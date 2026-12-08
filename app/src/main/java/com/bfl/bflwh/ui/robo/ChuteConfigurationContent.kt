@@ -67,6 +67,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -119,10 +121,42 @@ fun ChuteConfigurationContent(
     var shopsLoading by remember { mutableStateOf(false) }
     var showShopPicker by remember { mutableStateOf(false) }
 
+    val scope = rememberCoroutineScope()
+    var chuteChecking by remember { mutableStateOf(false) }
+
+    /** Validates the Chute ID in ROBOTICS.dbo.ChuteIdMaster; Status 0 -> Normal, else Disable. */
     fun onChuteScanned() {
+        if (chuteChecking) return
         chuteId = chuteId.trim()
-        chuteScanned = chuteId.isNotEmpty()
-        focusManager.clearFocus()
+        chuteScanned = false
+        if (chuteId.isEmpty()) {
+            error = "Please enter Chute ID"
+            return
+        }
+        val scanned = chuteId
+        chuteChecking = true
+        scope.launch {
+            try {
+                val details = RoboRepository.chuteDetails(scanned)
+                if (chuteId != scanned) return@launch // edited while checking
+                if (details == null) {
+                    error = "Invalid Chute ID: $scanned"
+                    chuteId = ""; status = ""; shop = ""; toteId = ""
+                    chuteFocus.requestFocus()
+                } else {
+                    status = if (details.status == "0") "Normal" else "Disable"
+                    // Current configuration from ChuteConfiguration: Shop as "shopid - shopname", Tote ID.
+                    shop = details.shopDisplay
+                    toteId = details.toteId
+                    chuteScanned = true
+                    focusManager.clearFocus()
+                }
+            } catch (e: Exception) {
+                error = "Cannot validate Chute ID: ${e.message}"
+            } finally {
+                chuteChecking = false
+            }
+        }
     }
 
     fun clearAll() {
@@ -147,7 +181,7 @@ fun ChuteConfigurationContent(
     LaunchedEffect(Unit) {
         shopsLoading = true
         try {
-            shops = RoboRepository.shopNames()
+            shops = RoboRepository.shops()
         } catch (e: Exception) {
             error = "Cannot load shops: ${e.message}"
         } finally {
@@ -169,6 +203,7 @@ fun ChuteConfigurationContent(
                 onValueChange = {
                     chuteId = it
                     chuteScanned = false
+                    status = ""; shop = ""; toteId = ""
                 },
                 label = { Text("Chute ID") },
                 leadingIcon = { Icon(Icons.Filled.QrCode2, contentDescription = null) },
@@ -184,7 +219,11 @@ fun ChuteConfigurationContent(
                             .padding(end = 6.dp)
                             .size(36.dp)
                     ) {
-                        Icon(Icons.Filled.QrCodeScanner, contentDescription = "Scan", modifier = Modifier.size(20.dp))
+                        if (chuteChecking) {
+                            CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        } else {
+                            Icon(Icons.Filled.QrCodeScanner, contentDescription = "Scan", modifier = Modifier.size(20.dp))
+                        }
                     }
                 },
                 singleLine = true,
@@ -217,6 +256,11 @@ fun ChuteConfigurationContent(
             }
         }
 
+        // Two grids sharing the space between the fields and the buttons (columns and data to be defined).
+        GridSection(title = "Grid 1", modifier = Modifier.weight(1f))
+        GridSection(title = "Grid 2", modifier = Modifier.weight(1f))
+
+        // Clear / Save at the bottom of the page.
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
             SecondaryActionButton(
                 text = "Clear",
@@ -231,10 +275,6 @@ fun ChuteConfigurationContent(
                 modifier = Modifier.weight(1f)
             )
         }
-
-        // Two grids under the buttons, sharing the rest of the page (columns and data to be defined).
-        GridSection(title = "Grid 1", modifier = Modifier.weight(1f))
-        GridSection(title = "Grid 2", modifier = Modifier.weight(1f))
     }
 
     if (showShopPicker) {
