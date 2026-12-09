@@ -23,8 +23,8 @@ android {
         applicationId = "com.bflgroup.bflwh"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.01"
+        versionCode = 8
+        versionName = "1.07"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
