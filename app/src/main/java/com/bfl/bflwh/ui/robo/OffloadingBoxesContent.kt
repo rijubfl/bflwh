@@ -17,17 +17,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -61,12 +62,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bfl.bflwh.data.OffloadingRepository.BoxType
 import com.bfl.bflwh.data.OffloadingRepository.ScannedBox
 import com.bfl.bflwh.data.SettingsStore
 import com.bfl.bflwh.ui.common.BflDialog
@@ -87,12 +90,18 @@ private val DangerRed = Color(0xFFC62828)
 private val DateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy")
 private val TimeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")
 
+/** Box type colours: green = Normal, orange = Excess. */
+private val NormalGreen = Color(0xFF2E7D32)
+private val ExcessOrange = Color(0xFFEF6C00)
+private fun BoxType.color() = if (this == BoxType.EXCESS) ExcessOrange else NormalGreen
+
 /** Width from which Container No, PO No and Entry Date share one row (tablets, desktop windows). */
 private val WideLayout = 600.dp
 
 /**
  * Robo > Offloading Boxes: boxes unloaded from an inbound container.
- * Scan the Container No (its PO comes from USA..USAORGFILE), then scan the boxes; duplicates are refused.
+ * Container No (scan or type) loads its POs and boxes from USA..USAOrgFile; with several POs one must be picked.
+ * Each box scan is checked against the selected PO: Normal, or Excess after the user confirms (optional reason).
  * Save writes the container, PO, entry date and boxes as one transaction.
  */
 @Composable
@@ -105,17 +114,21 @@ fun OffloadingBoxesContent(
     val containerFocus = remember { FocusRequester() }
     val poFocus = remember { FocusRequester() }
     val boxFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
 
     var confirmSave by rememberSaveable { mutableStateOf(false) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     var boxToRemove by remember { mutableStateOf<ScannedBox?>(null) }
 
+    fun focusBox() = runCatching { boxFocus.requestFocus() }
+    fun focusContainer() = runCatching { containerFocus.requestFocus() }
+
     fun focusNext() {
         runCatching {
             when {
                 !vm.containerReady -> containerFocus.requestFocus()
+                vm.poSelectionNeeded -> Unit // waiting for the PO pick
                 vm.poEditable && vm.poNo.isBlank() && vm.boxes.isEmpty() -> poFocus.requestFocus()
-                vm.poOptions.isNotEmpty() && vm.poNo.isBlank() -> Unit // waiting for the PO pick
                 else -> boxFocus.requestFocus()
             }
         }
@@ -126,49 +139,56 @@ fun OffloadingBoxesContent(
         vm.onPageLoad()
         focusNext()
     }
-    // Container looked up: on to PO (not linked) or Box No.
+    // Container looked up: on to PO (pick / type) or Box No.
     LaunchedEffect(vm.containerStatus) {
         if (vm.containerReady) focusNext()
     }
+    // Excess Box dialog: take focus off the Box No field behind it. While that scan field (Keyboard Enable off)
+    // keeps focus, every keyboard show is dropped, so the dialog's Reason field could not be typed in.
+    // Focus goes back to Box No when the dialog closes (Yes / No).
+    LaunchedEffect(vm.pendingExcess) {
+        if (vm.pendingExcess != null) focusManager.clearFocus(force = true)
+    }
 
     Column(
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxSize()
             .padding(contentPadding)
-            .padding(16.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Container No can always be typed (on-screen keyboard), as well as scanned.
             val container = @Composable { modifier: Modifier ->
-                SoftKeyboardGate(keyboardEnabled = keyboardEnabled) {
-                    ScanField(
-                        label = "Container No *",
-                        value = vm.containerNo,
-                        onValueChange = vm::onContainerChange,
-                        onScan = vm::lookupContainer,
-                        icon = Icons.Filled.QrCode2,
-                        loading = vm.containerStatus == ContainerStatus.CHECKING,
-                        readOnly = vm.containerLocked,
-                        supporting = when {
-                            vm.containerLocked -> "Clear to change the container"
-                            vm.containerStatus == ContainerStatus.NOT_FOUND -> "Not found: enter PO No manually"
-                            else -> null
-                        },
-                        modifier = modifier.focusRequester(containerFocus)
-                    )
-                }
+                ScanField(
+                    label = "Container No *",
+                    value = vm.containerNo,
+                    onValueChange = vm::onContainerChange,
+                    onScan = vm::lookupContainer,
+                    icon = Icons.Filled.QrCode2,
+                    loading = vm.containerStatus == ContainerStatus.CHECKING,
+                    readOnly = vm.containerLocked,
+                    supporting = when {
+                        vm.containerLocked -> "Clear to change the container"
+                        vm.containerStatus == ContainerStatus.NOT_FOUND -> "Not found: enter PO No manually"
+                        else -> null
+                    },
+                    modifier = modifier.focusRequester(containerFocus)
+                )
             }
             val po = @Composable { modifier: Modifier ->
                 PoField(
                     value = vm.poNo,
                     options = vm.poOptions,
                     editable = vm.poEditable && !vm.containerLocked,
+                    pickable = !vm.containerLocked,
+                    highlight = vm.poSelectionNeeded,
                     onValueChange = vm::onPoChange,
                     onPick = {
                         vm.onPoPick(it)
-                        runCatching { boxFocus.requestFocus() }
+                        focusBox()
                     },
-                    onDone = { runCatching { boxFocus.requestFocus() } },
+                    onDone = { focusBox() },
                     modifier = modifier.focusRequester(poFocus)
                 )
             }
@@ -188,7 +208,7 @@ fun OffloadingBoxesContent(
                     date(Modifier.weight(1f))
                 }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     container(Modifier.fillMaxWidth())
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         po(Modifier.weight(1.25f))
@@ -199,6 +219,7 @@ fun OffloadingBoxesContent(
         }
 
         // Box No: scanner / PDA scanner / typing. Enter (sent by scanners) adds it to the grid.
+        // Kept enabled while a PO must be picked, so a scan then shows "Please select a PO Number." instead of being lost.
         SoftKeyboardGate(keyboardEnabled = keyboardEnabled) {
             ScanField(
                 label = "Box No *",
@@ -206,15 +227,26 @@ fun OffloadingBoxesContent(
                 onValueChange = vm::onBoxChange,
                 onScan = {
                     vm.addBox()
-                    runCatching { boxFocus.requestFocus() }
+                    if (vm.pendingExcess == null) focusBox()
                 },
                 icon = Icons.Filled.Inventory2,
                 enabled = vm.containerReady,
-                supporting = if (!vm.containerReady) "Scan the Container No first" else null,
+                supporting = when {
+                    !vm.containerReady -> "Scan the Container No first"
+                    vm.poSelectionNeeded -> "Select a PO Number first"
+                    else -> null
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .focusRequester(boxFocus)
             )
+        }
+
+        // Summary: total / normal / excess.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            StatTile("Total", vm.boxes.size, Color.Black, BflYellow.copy(alpha = 0.35f), Modifier.weight(1f))
+            StatTile("Matched", vm.normalCount, NormalGreen, NormalGreen.copy(alpha = 0.10f), Modifier.weight(1f))
+            StatTile("Excess", vm.excessCount, ExcessOrange, ExcessOrange.copy(alpha = 0.12f), Modifier.weight(1f))
         }
 
         BoxGrid(
@@ -229,7 +261,7 @@ fun OffloadingBoxesContent(
                 icon = Icons.Filled.Clear,
                 onClick = {
                     if (vm.hasData) confirmClear = true else {
-                        vm.clear(); runCatching { containerFocus.requestFocus() }
+                        vm.clear(); focusContainer()
                     }
                 },
                 enabled = !vm.saving,
@@ -248,20 +280,36 @@ fun OffloadingBoxesContent(
         }
     }
 
+    vm.pendingExcess?.let { box ->
+        ExcessBoxDialog(
+            boxNo = box,
+            poNo = vm.poNo,
+            onYes = { reason ->
+                vm.confirmExcess(reason)
+                focusBox()
+            },
+            onNo = {
+                vm.cancelExcess()
+                focusBox()
+            }
+        )
+    }
+
     if (confirmSave) {
         BflDialog(
-            title = "Save Offloading",
+            title = "Save Supplier Boxes",
             message = buildString {
                 append("Container: ${vm.containerNo}\n")
                 if (vm.poNo.isNotBlank()) append("PO: ${vm.poNo}\n")
-                append("Boxes: ${vm.boxes.size}\n\nAre you sure to save?")
+                append("Total Boxes: ${vm.boxes.size}\n")
+                append("Matched: ${vm.normalCount}   Excess: ${vm.excessCount}\n\nAre you sure to save?")
             },
-            kind = DialogKind.Question,
+            kind = if (vm.excessCount > 0) DialogKind.Warning else DialogKind.Question,
             confirmText = "Save",
             dismissText = "Cancel",
             onConfirm = {
                 confirmSave = false
-                vm.save(onSaved = { runCatching { containerFocus.requestFocus() } })
+                vm.save(onSaved = { focusContainer() })
             },
             onDismiss = { confirmSave = false }
         )
@@ -278,31 +326,69 @@ fun OffloadingBoxesContent(
             onConfirm = {
                 confirmClear = false
                 vm.clear()
-                runCatching { containerFocus.requestFocus() }
+                focusContainer()
             },
             onDismiss = { confirmClear = false }
         )
     }
 
+    // Delete a wrongly scanned box (only from this unsaved session).
     boxToRemove?.let { box ->
         BflDialog(
-            title = "Remove Box",
-            message = "Remove box ${box.boxNo} from the list?",
+            title = "Delete Box",
+            message = "Are you sure you want to delete this scanned box?\n\n${box.boxNo} (${box.type.label})",
             kind = DialogKind.Danger,
-            confirmText = "Remove",
+            confirmText = "Delete",
             dismissText = "Cancel",
             onConfirm = {
                 vm.removeBox(box)
                 boxToRemove = null
-                runCatching { boxFocus.requestFocus() }
+                focusBox()
             },
-            onDismiss = { boxToRemove = null }
+            onDismiss = {
+                boxToRemove = null
+                focusBox()
+            }
         )
     }
 
     // Same as the other Robo pages: red toast with the alert tone / vibration for warnings, green for success.
     MessageToast(message = vm.error, onDismiss = { vm.error = null })
     if (vm.error == null) MessageToast(message = vm.message, onDismiss = { vm.message = null }, color = ToastGreen, alert = false)
+}
+
+/** "Box does not exist under selected PO. Add it as Excess Box?" with an optional reason. */
+@Composable
+private fun ExcessBoxDialog(boxNo: String, poNo: String, onYes: (String) -> Unit, onNo: () -> Unit) {
+    var reason by remember(boxNo) { mutableStateOf("") }
+    BflDialog(
+        title = "Excess Box",
+        message = "Box $boxNo does not exist under selected PO${if (poNo.isNotBlank()) " $poNo" else ""}.\n" +
+            "Do you want to add it as Excess Box?",
+        kind = DialogKind.Warning,
+        confirmText = "Yes",
+        dismissText = "No",
+        dismissible = false,
+        onConfirm = { onYes(reason) },
+        onDismiss = onNo
+    ) {
+        TextField(
+            value = reason,
+            onValueChange = { if (it.length <= 500) reason = it },
+            label = { Text("Reason (optional)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, capitalization = KeyboardCapitalization.Sentences),
+            keyboardActions = KeyboardActions(onDone = { onYes(reason) }),
+            shape = FieldShape,
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = Color(0xFFF5F5F5),
+                unfocusedContainerColor = Color(0xFFF5F5F5),
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
 
 /** Scan text box with the yellow scan button (as Chute ID); Enter or the button calls [onScan]. */
@@ -361,8 +447,8 @@ private fun ScanField(
 }
 
 /**
- * PO No: filled from the container. A container with several POs shows them in a dropdown;
- * a container not found (or without PO) lets the user type it.
+ * PO No: one PO is filled in and selected; several POs are picked from a dropdown ([highlight] while none is
+ * picked); a container not found (or without PO) lets the user type it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -370,12 +456,14 @@ private fun PoField(
     value: String,
     options: List<String>,
     editable: Boolean,
+    pickable: Boolean,
+    highlight: Boolean,
     onValueChange: (String) -> Unit,
     onPick: (String) -> Unit,
     onDone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (options.isEmpty()) {
+    if (options.size <= 1) {
         TextField(
             value = value,
             onValueChange = onValueChange,
@@ -394,21 +482,32 @@ private fun PoField(
     }
 
     var expanded by remember { mutableStateOf(false) }
-    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }, modifier = modifier) {
+    // Several POs and none picked yet: open the list right away.
+    LaunchedEffect(options, highlight) { if (highlight && pickable) expanded = true }
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = { if (pickable) expanded = it },
+        modifier = modifier
+    ) {
         TextField(
             value = value,
             onValueChange = {},
             readOnly = true,
-            label = { Text("PO No") },
+            label = { Text(if (highlight) "Select PO No *" else "PO No") },
             leadingIcon = { Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null) },
-            placeholder = { Text("Select PO", color = SubText) },
+            placeholder = { Text("${options.size} POs", color = SubText) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             singleLine = true,
             shape = FieldShape,
-            colors = fieldColors(),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = if (highlight) BflYellow.copy(alpha = 0.25f) else Color.White,
+                unfocusedContainerColor = if (highlight) BflYellow.copy(alpha = 0.25f) else Color.White,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = pickable)
         )
         ExposedDropdownMenu(
             expanded = expanded,
@@ -417,7 +516,7 @@ private fun PoField(
         ) {
             options.forEach { option ->
                 DropdownMenuItem(
-                    text = { Text(option, color = Color.Black) },
+                    text = { Text(option, color = Color.Black, fontWeight = if (option == value) FontWeight.Bold else FontWeight.Normal) },
                     trailingIcon = if (option == value) {
                         { Icon(Icons.Filled.Check, contentDescription = "Selected", tint = Color.Black) }
                     } else null,
@@ -457,8 +556,33 @@ private fun fieldColors() = TextFieldDefaults.colors(
 )
 
 /**
- * Scanned boxes grid (same card look as the other Robo grids): header with the total count,
- * column titles, newest box on top and highlighted, remove button per row.
+ * One summary figure (Total / Matched / Excess): a compact one-line pill, number then label.
+ * The tiles share the row's width, so they grow on tablets and shrink on small PDAs (label ellipsized last).
+ */
+@Composable
+private fun StatTile(label: String, value: Int, color: Color, background: Color, modifier: Modifier = Modifier) {
+    Surface(shape = RoundedCornerShape(8.dp), color = background, modifier = modifier) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+        ) {
+            Text("$value", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = color, maxLines = 1)
+            Spacer(Modifier.width(4.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Scanned boxes grid (same card look as the other Robo grids): #, Box No (+ scan time), Box Type, Action.
+ * Newest box on top and highlighted.
  */
 @Composable
 private fun BoxGrid(
@@ -477,31 +601,16 @@ private fun BoxGrid(
         modifier = modifier.fillMaxWidth()
     ) {
         Column {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            Text(
+                "Scanned Boxes",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.Black,
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(GridHeaderBg)
-                    .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
-            ) {
-                Text(
-                    "Scanned Boxes",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.Black,
-                    modifier = Modifier.weight(1f)
-                )
-                // Total scanned box count.
-                Surface(shape = RoundedCornerShape(50), color = BflYellow) {
-                    Text(
-                        "Total: ${boxes.size}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.Black,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                }
-            }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            )
 
             if (boxes.isEmpty()) {
                 Column(
@@ -521,18 +630,18 @@ private fun BoxGrid(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ColumnHeaderBg)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
             ) {
-                HeaderCell("#", Modifier.width(40.dp))
+                HeaderCell("#", Modifier.width(36.dp))
                 HeaderCell("Box No", Modifier.weight(1f))
-                HeaderCell("Time", Modifier.width(72.dp))
-                Spacer(Modifier.width(40.dp))
+                HeaderCell("Box Type", Modifier.width(76.dp))
+                HeaderCell("Action", Modifier.width(48.dp))
             }
             HorizontalDivider(color = GridHeaderBg)
 
             val rows = remember(boxes) { boxes.withIndex().reversed() }
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                items(rows, key = { it.value.boxNo.uppercase() }) { (index, box) ->
+                items(rows, key = { "${it.value.boxNo}|${it.value.scannedAt}" }) { (index, box) ->
                     BoxRow(
                         seq = index + 1,
                         box = box,
@@ -570,28 +679,51 @@ private fun BoxRow(seq: Int, box: ScannedBox, latest: Boolean, shaded: Boolean, 
                     else -> Color.White
                 }
             )
-            .padding(start = 12.dp, end = 4.dp)
+            .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
     ) {
-        Text("$seq", style = MaterialTheme.typography.bodyMedium, color = SubText, modifier = Modifier.width(40.dp))
-        Text(
-            box.boxNo,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
-            color = Color.Black,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            box.scannedAt.format(TimeFormat),
-            style = MaterialTheme.typography.bodySmall,
-            color = SubText,
-            modifier = Modifier.width(72.dp)
-        )
-        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-            IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove ${box.boxNo}", tint = DangerRed)
+        Text("$seq", style = MaterialTheme.typography.bodyMedium, color = SubText, modifier = Modifier.width(36.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                box.boxNo,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                box.scannedAt.format(TimeFormat) + if (box.excessReason.isNotBlank()) "  •  ${box.excessReason}" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = SubText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box(Modifier.width(76.dp)) { TypeChip(box.type) }
+        Box(Modifier.width(48.dp), contentAlignment = Alignment.Center) {
+            IconButton(onClick = onRemove, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete ${box.boxNo}", tint = DangerRed)
             }
+        }
+    }
+}
+
+/** Box Type indicator: green dot + Normal, orange dot + Excess. */
+@Composable
+private fun TypeChip(type: BoxType) {
+    val color = type.color()
+    Surface(shape = RoundedCornerShape(50), color = color.copy(alpha = 0.12f)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .background(color, CircleShape)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(type.label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = color)
         }
     }
 }

@@ -6,7 +6,9 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bfl.bflwh.data.OffloadingRepository
+import com.bfl.bflwh.data.OffloadingRepository.BoxType
 import com.bfl.bflwh.data.OffloadingRepository.ScannedBox
+import com.bfl.bflwh.data.db.DbSession
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -16,9 +18,9 @@ enum class ContainerStatus {
     /** Not looked up yet (or edited since). */
     NONE,
     CHECKING,
-    /** In USA..USAORGFILE: PO comes from the container. */
+    /** In USA..USAOrgFile: POs and their boxes are known. */
     FOUND,
-    /** Not in USA..USAORGFILE: PO may be typed in. */
+    /** Not in USA..USAOrgFile: PO may be typed in, boxes cannot be checked. */
     NOT_FOUND
 }
 
@@ -34,15 +36,20 @@ class OffloadingBoxesViewModel : ViewModel() {
         private set
     var poNo by mutableStateOf("")
         private set
-    /** POs of the container when it has more than one: the user picks one. */
+    /** The container's POs (from USA..USAOrgFile); more than one = the user must pick. */
     var poOptions by mutableStateOf<List<String>>(emptyList())
         private set
+    /** PO -> expected box keys ([OffloadingRepository.boxKey]) of the found container. */
+    private var expectedBoxes: Map<String, Set<String>> = emptyMap()
     var entryDate: LocalDate by mutableStateOf(LocalDate.now())
         private set
     var boxNo by mutableStateOf("")
         private set
     /** Scanned boxes, in scan order. */
     var boxes by mutableStateOf<List<ScannedBox>>(emptyList())
+        private set
+    /** Box not under the selected PO, waiting for "add it as Excess Box?" Yes / No. */
+    var pendingExcess by mutableStateOf<String?>(null)
         private set
     var saving by mutableStateOf(false)
         private set
@@ -51,16 +58,26 @@ class OffloadingBoxesViewModel : ViewModel() {
     var error by mutableStateOf<String?>(null)
     var message by mutableStateOf<String?>(null)
 
-    /** Container is set and looked up: boxes may be scanned. */
+    val normalCount: Int get() = boxes.count { it.type == BoxType.NORMAL }
+    val excessCount: Int get() = boxes.count { it.type == BoxType.EXCESS }
+
+    /** Container is set and looked up. */
     val containerReady: Boolean
         get() = containerStatus == ContainerStatus.FOUND || containerStatus == ContainerStatus.NOT_FOUND
 
-    /** PO can be typed only when the container is not linked to a PO. */
+    /** The container has several POs and none is picked yet: box scanning is blocked. */
+    val poSelectionNeeded: Boolean
+        get() = containerStatus == ContainerStatus.FOUND && poOptions.size > 1 && poNo.isBlank()
+
+    /** Boxes can be scanned: container looked up and, with several POs, one picked. */
+    val canScanBoxes: Boolean get() = containerReady && !poSelectionNeeded
+
+    /** PO can be typed only when the container is not found (no PO list to pick from). */
     val poEditable: Boolean
         get() = containerStatus == ContainerStatus.NOT_FOUND ||
-            (containerStatus == ContainerStatus.FOUND && poOptions.isEmpty() && poNo.isEmpty())
+            (containerStatus == ContainerStatus.FOUND && poOptions.isEmpty())
 
-    /** Container No can no longer change once boxes are scanned against it (Clear first). */
+    /** Container No and PO can no longer change once boxes are scanned against them (Clear first). */
     val containerLocked: Boolean get() = boxes.isNotEmpty()
 
     val hasData: Boolean get() = containerNo.isNotBlank() || poNo.isNotBlank() || boxes.isNotEmpty()
@@ -73,12 +90,17 @@ class OffloadingBoxesViewModel : ViewModel() {
     fun onContainerChange(value: String) {
         if (containerLocked) return
         containerNo = value
+        resetPo()
+    }
+
+    private fun resetPo() {
         containerStatus = ContainerStatus.NONE
         poNo = ""
         poOptions = emptyList()
+        expectedBoxes = emptyMap()
     }
 
-    /** Container scanned / Enter / scan button: looks up its PO in USA..USAORGFILE. */
+    /** Container scanned / typed + Enter / scan button: loads its POs and boxes from USA..USAOrgFile. */
     fun lookupContainer() {
         if (containerStatus == ContainerStatus.CHECKING || containerLocked) return
         val scanned = containerNo.trim()
@@ -90,26 +112,23 @@ class OffloadingBoxesViewModel : ViewModel() {
         containerStatus = ContainerStatus.CHECKING
         viewModelScope.launch {
             try {
-                val pos = OffloadingRepository.containerPOs(scanned)
+                val byPo = OffloadingRepository.containerBoxes(scanned)
                 if (containerNo != scanned) return@launch // edited while checking
-                when {
-                    pos == null -> {
-                        containerStatus = ContainerStatus.NOT_FOUND
-                        poNo = ""
-                        poOptions = emptyList()
-                        error = "Container Number not found."
-                    }
-                    pos.size > 1 -> {
-                        containerStatus = ContainerStatus.FOUND
-                        poNo = ""
-                        poOptions = pos
-                        message = "Container has ${pos.size} POs, please select the PO"
-                    }
-                    else -> {
-                        containerStatus = ContainerStatus.FOUND
-                        poNo = pos.firstOrNull().orEmpty()
-                        poOptions = emptyList()
-                    }
+                if (byPo == null) {
+                    resetPo()
+                    containerStatus = ContainerStatus.NOT_FOUND
+                    error = "Container Number not found."
+                    return@launch
+                }
+                expectedBoxes = byPo
+                val pos = byPo.keys.filter { it.isNotBlank() }
+                containerStatus = ContainerStatus.FOUND
+                when (pos.size) {
+                    0 -> { poOptions = emptyList(); poNo = "" }
+                    // Single PO: auto-populated and selected.
+                    1 -> { poOptions = pos; poNo = pos.first() }
+                    // Several POs: the user must pick one before scanning boxes.
+                    else -> { poOptions = pos; poNo = ""; message = "Container has ${pos.size} POs, please select a PO Number" }
                 }
             } catch (e: Exception) {
                 if (containerNo == scanned) containerStatus = ContainerStatus.NONE
@@ -119,38 +138,73 @@ class OffloadingBoxesViewModel : ViewModel() {
     }
 
     fun onPoChange(value: String) {
-        if (poEditable) poNo = value
+        if (poEditable && !containerLocked) poNo = value
     }
 
     fun onPoPick(value: String) {
-        if (value in poOptions) poNo = value
+        if (value in poOptions && !containerLocked) poNo = value
     }
 
     fun onBoxChange(value: String) {
         boxNo = value
     }
 
-    /** Box scanned / Enter / add button: adds it to the grid unless blank or already scanned. */
+    /**
+     * Box scanned / Enter / add button. Refused when blank or already scanned. Under the selected PO -> Normal;
+     * not under it -> asks to add it as Excess ([pendingExcess]). Container not found -> Normal (cannot be checked).
+     */
     fun addBox() {
         val box = boxNo.trim()
-        when {
-            !containerReady -> error = "Please scan Container No first"
-            box.isEmpty() -> error = "Please scan Box No"
-            boxes.any { it.boxNo.equals(box, ignoreCase = true) } -> error = "Box $box is already scanned"
-            else -> boxes = boxes + ScannedBox(box, LocalDateTime.now())
-        }
         boxNo = ""
+        when {
+            !containerReady -> { error = "Please scan Container No first"; return }
+            poSelectionNeeded -> { error = "Please select a PO Number."; return }
+            box.isEmpty() -> { error = "Please scan Box No"; return }
+            isScanned(box) -> { error = "Box $box is already scanned"; return }
+        }
+        val expected = expectedBoxes[poNo]
+        if (containerStatus == ContainerStatus.FOUND && (expected == null || boxKey(box) !in expected)) {
+            pendingExcess = box
+        } else {
+            boxes = boxes + ScannedBox(box, LocalDateTime.now(), BoxType.NORMAL)
+        }
+    }
+
+    /** "Add it as Excess Box?" Yes: added as Excess with who added it and the optional reason. */
+    fun confirmExcess(reason: String) {
+        val box = pendingExcess ?: return
+        pendingExcess = null
+        if (isScanned(box)) return
+        boxes = boxes + ScannedBox(
+            boxNo = box,
+            scannedAt = LocalDateTime.now(),
+            type = BoxType.EXCESS,
+            excessReason = reason.trim(),
+            excessBy = DbSession.user?.username.orEmpty()
+        )
+    }
+
+    /** "Add it as Excess Box?" No: the box is not added. */
+    fun cancelExcess() {
+        pendingExcess = null
     }
 
     fun removeBox(box: ScannedBox) {
         boxes = boxes - box
     }
 
+    private fun boxKey(box: String) = OffloadingRepository.boxKey(box, containerNo)
+
+    private fun isScanned(box: String): Boolean {
+        val key = boxKey(box)
+        return boxes.any { boxKey(it.boxNo) == key }
+    }
+
     /** Missing / wrong input before Save, or null when it can be saved. */
     fun saveProblem(): String? = when {
         containerNo.isBlank() -> "Please enter Container No"
         !containerReady -> "Please scan Container No first"
-        containerStatus == ContainerStatus.FOUND && poOptions.isNotEmpty() && poNo.isBlank() -> "Please select PO No"
+        poSelectionNeeded -> "Please select a PO Number."
         boxes.isEmpty() -> "Please scan at least one Box No"
         else -> null
     }
@@ -162,6 +216,7 @@ class OffloadingBoxesViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 val count = boxes.size
+                val excess = excessCount
                 val id = OffloadingRepository.save(
                     containerNo = containerNo.trim(),
                     poNo = poNo.trim(),
@@ -170,7 +225,7 @@ class OffloadingBoxesViewModel : ViewModel() {
                     boxes = boxes
                 )
                 clear()
-                message = "Saved $count boxes (Ref $id)"
+                message = "Saved $count boxes" + (if (excess > 0) " ($excess excess)" else "") + " - Ref $id"
                 onSaved()
             } catch (e: Exception) {
                 error = "Cannot save: ${e.message}"
@@ -182,11 +237,10 @@ class OffloadingBoxesViewModel : ViewModel() {
 
     fun clear() {
         containerNo = ""
-        containerStatus = ContainerStatus.NONE
-        poNo = ""
-        poOptions = emptyList()
+        resetPo()
         boxNo = ""
         boxes = emptyList()
+        pendingExcess = null
         entryDate = LocalDate.now()
     }
 }

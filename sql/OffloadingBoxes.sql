@@ -1,4 +1,4 @@
--- Robo > Offloading Boxes (OffloadingRepository.kt).
+-- Robo > Supplier Boxes (menu id nav_offloading_boxes; OffloadingRepository.kt).
 -- Run on EACH warehouse SQL Server that will use the screen (the app saves on the logged-in warehouse server,
 -- the same server it reads USA..USAORGFILE from). Safe to run again: every step checks first.
 USE BFLDATA;
@@ -42,6 +42,21 @@ BEGIN
 END
 GO
 
+-- 2b. Excess Box handling (app 1.05+). Box type per box, with audit of excess boxes, and the counts per type.
+--     A box is NORMAL when it is under the selected PO in USA..USAOrgFile (BOL), else EXCESS after the user confirms.
+IF COL_LENGTH('dbo.OffloadingBoxDetail', 'BoxType') IS NULL
+    ALTER TABLE dbo.OffloadingBoxDetail ADD
+        BoxType      VARCHAR(20)  NOT NULL CONSTRAINT DF_OffloadingBoxDetail_BoxType DEFAULT ('NORMAL'),  -- NORMAL / EXCESS
+        IsExcess     BIT          NOT NULL CONSTRAINT DF_OffloadingBoxDetail_IsExcess DEFAULT (0),
+        ExcessReason VARCHAR(500) NULL,                    -- optional reason typed by the user
+        ExcessBy     VARCHAR(50)  NULL;                    -- user who added the excess box (time = ScanTime)
+GO
+IF COL_LENGTH('dbo.OffloadingBoxHeader', 'NormalCount') IS NULL
+    ALTER TABLE dbo.OffloadingBoxHeader ADD
+        NormalCount  INT NOT NULL CONSTRAINT DF_OffloadingBoxHeader_NormalCount DEFAULT (0),
+        ExcessCount  INT NOT NULL CONSTRAINT DF_OffloadingBoxHeader_ExcessCount DEFAULT (0);
+GO
+
 -- 3. The PDA login (BFLPDA) needs to read and write the tables. Skip if BFLPDA already has
 --    db_datareader / db_datawriter (or db_owner) on BFLDATA; use the database user name if it differs.
 GRANT SELECT, INSERT ON dbo.OffloadingBoxHeader TO BFLPDA;
@@ -54,12 +69,12 @@ GO
 --      SELECT * FROM dbo.PdaMenuMaster WHERE MenuId = 'nav_auto_building';
 --      SELECT TOP 5 * FROM dbo.PdaMenuAccess WHERE MenuId = 'nav_auto_building';
 IF NOT EXISTS (SELECT 1 FROM dbo.PdaMenuMaster WHERE MenuId = 'nav_offloading_boxes')
-    INSERT INTO dbo.PdaMenuMaster (MenuId, MenuName, Access) VALUES ('nav_offloading_boxes', 'Offloading Boxes', 'Y');
+    INSERT INTO dbo.PdaMenuMaster (MenuId, MenuName, Access) VALUES ('nav_offloading_boxes', 'Supplier Boxes', 'Y');
 GO
 
 -- Grant the menu to the users who already have Auto Building (adjust the user list as needed):
 -- INSERT INTO dbo.PdaMenuAccess (UserId, MenuId, MenuName, Access)
--- SELECT a.UserId, 'nav_offloading_boxes', 'Offloading Boxes', 'Y'
+-- SELECT a.UserId, 'nav_offloading_boxes', 'Supplier Boxes', 'Y'
 -- FROM dbo.PdaMenuAccess a
 -- WHERE a.MenuId = 'nav_auto_building' AND a.Access = 'Y'
 --   AND NOT EXISTS (SELECT 1 FROM dbo.PdaMenuAccess b WHERE b.UserId = a.UserId AND b.MenuId = 'nav_offloading_boxes');

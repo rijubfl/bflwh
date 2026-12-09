@@ -127,7 +127,7 @@ private val menuSections = listOf(
             MenuItem(MenuIds.ROBO_CHUTE_CONFIG, "Chute Configuration", Icons.Filled.ViewColumn),
             MenuItem(MenuIds.ROBO_CHECK_IN_OUT, "Check IN / OUT", Icons.Filled.SwapHoriz),
             MenuItem(MenuIds.ROBO_AUTO_BUILDING, "Auto Building", Icons.Filled.AutoMode),
-            MenuItem(MenuIds.ROBO_OFFLOADING_BOXES, "Offloading Boxes", Icons.Filled.Unarchive, accessId = "nav_offloading_boxes")
+            MenuItem(MenuIds.ROBO_OFFLOADING_BOXES, "Supplier Boxes", Icons.Filled.Unarchive, accessId = "nav_offloading_boxes")
         )
     )
 )
