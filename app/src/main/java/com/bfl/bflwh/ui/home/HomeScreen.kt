@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Warehouse
 import androidx.compose.material.icons.filled.Menu
@@ -75,8 +76,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.bfl.bflwh.data.db.DbSession
 import com.bfl.bflwh.ui.profile.ProfileContent
 import com.bfl.bflwh.ui.robo.ChuteConfigurationContent
+import com.bfl.bflwh.ui.robo.OffloadingBoxesContent
 import com.bfl.bflwh.ui.settings.SettingsContent
 import com.bfl.bflwh.ui.theme.BflWhTheme
 import com.bfl.bflwh.ui.theme.BflYellow
@@ -91,13 +94,18 @@ object MenuIds {
     const val ROBO_CHUTE_CONFIG = "robo_chute_config"
     const val ROBO_CHECK_IN_OUT = "robo_check_in_out"
     const val ROBO_AUTO_BUILDING = "robo_auto_building"
+    const val ROBO_OFFLOADING_BOXES = "robo_offloading_boxes"
 
     val withScreens = setOf(
-        PROFILE, SETTINGS, ROBO_CHUTE_CONFIG
+        PROFILE, SETTINGS, ROBO_CHUTE_CONFIG, ROBO_OFFLOADING_BOXES
     )
 }
 
-private data class MenuItem(val id: String, val title: String, val icon: ImageVector)
+/**
+ * [accessId]: PdaMenuAccess / PdaMenuMaster MenuId the user must have (role-based security, as the old app's
+ * nav_* ids); the menu is hidden without it. null = shown to every user.
+ */
+private data class MenuItem(val id: String, val title: String, val icon: ImageVector, val accessId: String? = null)
 
 private data class MenuSection(val title: String, val items: List<MenuItem>)
 
@@ -118,10 +126,20 @@ private val menuSections = listOf(
         listOf(
             MenuItem(MenuIds.ROBO_CHUTE_CONFIG, "Chute Configuration", Icons.Filled.ViewColumn),
             MenuItem(MenuIds.ROBO_CHECK_IN_OUT, "Check IN / OUT", Icons.Filled.SwapHoriz),
-            MenuItem(MenuIds.ROBO_AUTO_BUILDING, "Auto Building", Icons.Filled.AutoMode)
+            MenuItem(MenuIds.ROBO_AUTO_BUILDING, "Auto Building", Icons.Filled.AutoMode),
+            MenuItem(MenuIds.ROBO_OFFLOADING_BOXES, "Offloading Boxes", Icons.Filled.Unarchive, accessId = "nav_offloading_boxes")
         )
     )
 )
+
+/** The user may see [item]: no access id, or the id is in the user's PdaMenuAccess menus (read at login). */
+private fun isMenuAllowed(item: MenuItem, activeMenus: Set<String>) =
+    item.accessId == null || activeMenus.any { it.equals(item.accessId, ignoreCase = true) }
+
+/** Menu sections with only the menus the user may see; sections left empty are dropped. */
+private fun visibleMenuSections(activeMenus: Set<String>) = menuSections
+    .map { section -> section.copy(items = section.items.filter { isMenuAllowed(it, activeMenus) }) }
+    .filter { it.items.isNotEmpty() }
 
 private val settingsItem = MenuItem(MenuIds.SETTINGS, "Settings", Icons.Filled.Settings)
 
@@ -141,12 +159,16 @@ fun HomeScreen(
     var selectedId by rememberSaveable { mutableStateOf(homeItem.id) }
     var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
     val selectedTitle = allMenuItems.firstOrNull { it.id == selectedId }?.title ?: homeItem.title
+    // Role-based menus: the user's PdaMenuAccess ids from login.
+    val activeMenus = DbSession.control.activeMenus
+    val sections = remember(activeMenus) { visibleMenuSections(activeMenus) }
 
     // Back from a menu page returns to Home instead of leaving the app.
     BackHandler(enabled = selectedId != homeItem.id) { selectedId = homeItem.id }
 
     val onMenuClick: (MenuItem) -> Unit = click@{ item ->
         if (item.id != homeItem.id && item.id != settingsItem.id && item.id != profileItem.id && !isMenuEnabled(item.id)) return@click
+        if (!isMenuAllowed(item, activeMenus)) return@click
         if (item.id == homeItem.id || item.id in MenuIds.withScreens) selectedId = item.id
         scope.launch {
             drawerState.close()
@@ -161,6 +183,7 @@ fun HomeScreen(
         drawerContent = {
             AppDrawer(
                 displayName = displayName,
+                sections = sections,
                 selectedId = selectedId,
                 onItemClick = onMenuClick,
                 onLogoutClick = {
@@ -200,7 +223,9 @@ fun HomeScreen(
                 MenuIds.PROFILE -> ProfileContent(displayName = displayName, contentPadding = padding)
                 MenuIds.SETTINGS -> SettingsContent(contentPadding = padding)
                 MenuIds.ROBO_CHUTE_CONFIG -> ChuteConfigurationContent(contentPadding = padding)
+                MenuIds.ROBO_OFFLOADING_BOXES -> OffloadingBoxesContent(contentPadding = padding)
                 else -> HomeContent(
+                    sections = sections,
                     onItemClick = onMenuClick,
                     contentPadding = padding
                 )
@@ -228,6 +253,7 @@ fun HomeScreen(
 @Composable
 private fun AppDrawer(
     displayName: String,
+    sections: List<MenuSection>,
     selectedId: String,
     onItemClick: (MenuItem) -> Unit,
     onLogoutClick: () -> Unit
@@ -238,7 +264,7 @@ private fun AppDrawer(
 
             DrawerItem(homeItem, selected = selectedId == homeItem.id, onClick = { onItemClick(homeItem) })
 
-            menuSections.forEach { section ->
+            sections.forEach { section ->
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 SectionLabel(section.title)
                 section.items.forEach { item ->
@@ -391,6 +417,7 @@ private fun RowScope.BottomBarItem(
 
 @Composable
 private fun HomeContent(
+    sections: List<MenuSection>,
     onItemClick: (MenuItem) -> Unit,
     contentPadding: PaddingValues
 ) {
@@ -403,7 +430,7 @@ private fun HomeContent(
             .fillMaxSize()
             .padding(contentPadding)
     ) {
-        menuSections.forEach { section ->
+        sections.forEach { section ->
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(
                     section.title,
