@@ -88,7 +88,6 @@ private val ColumnHeaderBg = Color(0xFFF5F5F5)
 private val SubText = Color(0xFF757575)
 private val DangerRed = Color(0xFFC62828)
 private val DateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy")
-private val TimeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")
 
 /** Box type colours: green = Normal, orange = Excess. */
 private val NormalGreen = Color(0xFF2E7D32)
@@ -581,7 +580,7 @@ private fun StatTile(label: String, value: Int, color: Color, background: Color,
 }
 
 /**
- * Scanned boxes grid (same card look as the other Robo grids): #, Box No (+ scan time), Box Type, Action.
+ * Scanned boxes grid (same card look as the other Robo grids): #, Box No, Box Type, Action.
  * Newest box on top and highlighted.
  */
 @Composable
@@ -682,23 +681,16 @@ private fun BoxRow(seq: Int, box: ScannedBox, latest: Boolean, shaded: Boolean, 
             .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
     ) {
         Text("$seq", style = MaterialTheme.typography.bodyMedium, color = SubText, modifier = Modifier.width(36.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                box.boxNo,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
-                color = Color.Black,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                box.scannedAt.format(TimeFormat) + if (box.excessReason.isNotBlank()) "  •  ${box.excessReason}" else "",
-                style = MaterialTheme.typography.bodySmall,
-                color = SubText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        // Box No only: scan time and excess reason are saved but not shown, to keep the rows short.
+        Text(
+            box.boxNo,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
+            color = Color.Black,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
         Box(Modifier.width(76.dp)) { TypeChip(box.type) }
         Box(Modifier.width(48.dp), contentAlignment = Alignment.Center) {
             IconButton(onClick = onRemove, modifier = Modifier.size(40.dp)) {
