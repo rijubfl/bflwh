@@ -78,3 +78,81 @@ GO
 -- FROM dbo.PdaMenuAccess a
 -- WHERE a.MenuId = 'nav_auto_building' AND a.Access = 'Y'
 --   AND NOT EXISTS (SELECT 1 FROM dbo.PdaMenuAccess b WHERE b.UserId = a.UserId AND b.MenuId = 'nav_offloading_boxes');
+
+-- 5. Pallets (app 1.09+). Each Save is one pallet: the pallet is also written to USA.dbo.UsaPallets and every box
+--    to USA.dbo.KNBBoxes, in the same transaction as the header / detail rows below.
+--    Pallet No = <ContNo>-<PO>/<seq> (or <ContNo>/<seq> without PO); seq is per container across all POs.
+--    Additive only: existing rows keep NULL in the new columns.
+IF COL_LENGTH('dbo.OffloadingBoxDetail', 'PalletNo') IS NULL
+    ALTER TABLE dbo.OffloadingBoxDetail ADD PalletNo VARCHAR(100) NULL;
+GO
+IF COL_LENGTH('dbo.OffloadingBoxHeader', 'PalletNo') IS NULL
+    ALTER TABLE dbo.OffloadingBoxHeader ADD
+        PalletNo      VARCHAR(100) NULL,                   -- = USA.dbo.UsaPallets.PalletNo
+        GroupName     VARCHAR(100) NULL,                   -- = UsaPallets.GroupName (hodata itemgroup, see the app)
+        Remarks       VARCHAR(250) NULL,                   -- = UsaPallets.Remarks / KNBBoxes.Remarks
+        SaveKey       VARCHAR(36)  NULL,                   -- PDA request id: a retried Save returns the first result
+        MainUserId    INT          NULL,                   -- fabsmain user id written to UsaPallets / KNBBoxes.userid
+        PrintCount    INT          NOT NULL CONSTRAINT DF_OffloadingBoxHeader_PrintCount DEFAULT (0),
+        LastPrintedOn DATETIME     NULL;
+GO
+-- Plain (not filtered / unique) indexes: filtered indexes would make every insert depend on the session's SET options.
+-- Pallet No uniqueness is enforced by the primary key of USA.dbo.UsaPallets, written in the same transaction;
+-- SaveKey is checked while the app holds the container's pallet lock (sp_getapplock), see OffloadingRepository.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_OffloadingBoxHeader_PalletNo' AND object_id = OBJECT_ID('dbo.OffloadingBoxHeader'))
+    CREATE INDEX IX_OffloadingBoxHeader_PalletNo ON dbo.OffloadingBoxHeader (PalletNo);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_OffloadingBoxHeader_SaveKey' AND object_id = OBJECT_ID('dbo.OffloadingBoxHeader'))
+    CREATE INDEX IX_OffloadingBoxHeader_SaveKey ON dbo.OffloadingBoxHeader (SaveKey);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_OffloadingBoxDetail_PalletNo' AND object_id = OBJECT_ID('dbo.OffloadingBoxDetail'))
+    CREATE INDEX IX_OffloadingBoxDetail_PalletNo ON dbo.OffloadingBoxDetail (PalletNo);
+GO
+
+-- 5b. Pallet sticker print / reprint audit: one row per print attempt from the PDA.
+IF OBJECT_ID('dbo.OffloadingPalletPrintLog', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OffloadingPalletPrintLog (
+        LogId      INT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_OffloadingPalletPrintLog PRIMARY KEY,
+        OffloadId  INT          NOT NULL
+            CONSTRAINT FK_OffloadingPalletPrintLog_Header REFERENCES dbo.OffloadingBoxHeader (OffloadId),
+        PalletNo   VARCHAR(100) NOT NULL,
+        PrintedOn  DATETIME     NOT NULL CONSTRAINT DF_OffloadingPalletPrintLog_PrintedOn DEFAULT (GETDATE()),
+        UserId     INT          NOT NULL,                  -- pdausers.userid
+        UserName   VARCHAR(50)  NOT NULL,
+        Printer    VARCHAR(100) NOT NULL,                  -- Bluetooth printer name (address)
+        IsReprint  BIT          NOT NULL,
+        Status     VARCHAR(10)  NOT NULL,                  -- SENT = label data sent to the printer, FAILED = not sent
+        Error      VARCHAR(500) NULL,
+        DeviceId   VARCHAR(64)  NOT NULL
+    );
+    CREATE INDEX IX_OffloadingPalletPrintLog_PalletNo ON dbo.OffloadingPalletPrintLog (PalletNo);
+END
+GO
+GRANT SELECT, UPDATE ON dbo.OffloadingBoxHeader TO BFLPDA;
+GRANT SELECT, INSERT ON dbo.OffloadingPalletPrintLog TO BFLPDA;
+GO
+
+-- 5c. Reprint permission: a pallet sticker can be printed once after Save by any Supplier Boxes user;
+--     printing it again needs 'perm_supplier_boxes_reprint' (Access = 'Y' in PdaMenuMaster and PdaMenuAccess).
+--     Not a menu: the PDA drawer ignores it.
+IF NOT EXISTS (SELECT 1 FROM dbo.PdaMenuMaster WHERE MenuId = 'perm_supplier_boxes_reprint')
+    INSERT INTO dbo.PdaMenuMaster (MenuId, MenuName, Access) VALUES ('perm_supplier_boxes_reprint', 'Supplier Boxes - Reprint Pallet', 'Y');
+GO
+-- INSERT INTO dbo.PdaMenuAccess (UserId, MenuId, MenuName, Access)
+-- VALUES (<userid>, 'perm_supplier_boxes_reprint', 'Supplier Boxes - Reprint Pallet', 'Y');
+
+-- 5d. The PDA login also writes USA.dbo.UsaPallets / KNBBoxes and reads HODATA (group name).
+--     BFLPDA already has these on 192.168.5.51; on another server check with
+--       SELECT HAS_PERMS_BY_NAME('USA.dbo.UsaPallets', 'OBJECT', 'INSERT'), HAS_PERMS_BY_NAME('USA.dbo.KNBBoxes', 'OBJECT', 'INSERT'),
+--              HAS_PERMS_BY_NAME('HODATA.dbo.itemgroup', 'OBJECT', 'SELECT'), HAS_PERMS_BY_NAME('HODATA.dbo.vUSAOrder', 'OBJECT', 'SELECT');
+
+-- Rollback of step 5 (only if the app is rolled back to 1.08 or older; pallets already written to
+-- USA.dbo.UsaPallets / KNBBoxes stay, they are normal pallets):
+--   DROP TABLE dbo.OffloadingPalletPrintLog;
+--   DROP INDEX IX_OffloadingBoxHeader_PalletNo ON dbo.OffloadingBoxHeader;
+--   DROP INDEX IX_OffloadingBoxHeader_SaveKey ON dbo.OffloadingBoxHeader;
+--   DROP INDEX IX_OffloadingBoxDetail_PalletNo ON dbo.OffloadingBoxDetail;
+--   ALTER TABLE dbo.OffloadingBoxHeader DROP CONSTRAINT DF_OffloadingBoxHeader_PrintCount;
+--   ALTER TABLE dbo.OffloadingBoxHeader DROP COLUMN PalletNo, GroupName, Remarks, SaveKey, MainUserId, PrintCount, LastPrintedOn;
+--   ALTER TABLE dbo.OffloadingBoxDetail DROP COLUMN PalletNo;
+--   DELETE FROM dbo.PdaMenuAccess WHERE MenuId = 'perm_supplier_boxes_reprint';
+--   DELETE FROM dbo.PdaMenuMaster WHERE MenuId = 'perm_supplier_boxes_reprint';

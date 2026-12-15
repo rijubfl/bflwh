@@ -164,7 +164,9 @@ class DbAuthRepository : AuthRepository {
         val sql = """
             select userid, username, SealPrint, FcCode, PrntName,
                    allB = isnull(UserAllowMixCategoryBuild, 'N'),
-                   empCode = (select RecStartingNo from fabsmain.dbo.[user] where userid = a.mainuserid)
+                   empCode = (select RecStartingNo from fabsmain.dbo.[user] where userid = a.mainuserid),
+                   mainUserId = isnull(a.mainuserid, 0),
+                   mainUserName = (select top 1 username from fabsmain.dbo.[user] where userid = a.mainuserid)
             from pdausers a
             where username = ? and pass = ?
         """.trimIndent()
@@ -182,7 +184,9 @@ class DbAuthRepository : AuthRepository {
                     fcCode = rs.getString("FcCode").orEmpty().trim(),
                     sealPrinterName = rs.getString("SealPrint").orEmpty().trim(),
                     userPrinterName = rs.getString("PrntName").orEmpty().trim(),
-                    allowMixCategoryBuild = rs.getString("allB")?.trim() == "Y"
+                    allowMixCategoryBuild = rs.getString("allB")?.trim() == "Y",
+                    mainUserId = rs.getInt("mainUserId"),
+                    mainUserName = rs.getString("mainUserName").orEmpty().trim()
                 )
             }
         }
