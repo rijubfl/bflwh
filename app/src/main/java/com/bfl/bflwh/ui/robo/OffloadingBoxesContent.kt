@@ -3,7 +3,18 @@ package com.bfl.bflwh.ui.robo
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -11,7 +22,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -102,11 +112,9 @@ import java.time.format.DateTimeFormatter
 
 private val FieldShape = RoundedCornerShape(12.dp)
 private val GridHeaderBg = Color(0xFFE0E0E0)
-private val ColumnHeaderBg = Color(0xFFF5F5F5)
 private val SubText = Color(0xFF757575)
 private val DangerRed = Color(0xFFC62828)
 private val DateFormat = DateTimeFormatter.ofPattern("dd/MM/yyyy")
-private val ScanTimeFormat = DateTimeFormatter.ofPattern("dd/MM/yy HH:mm:ss")
 
 /** Box type colours: green = Normal, orange = Excess. */
 private val NormalGreen = Color(0xFF2E7D32)
@@ -119,15 +127,20 @@ private val ProvisionalAmber = Color(0xFF8D6E00)
 /** Width from which Container No, PO No and Entry Date share one row (tablets, desktop windows). */
 private val WideLayout = 600.dp
 
-/** Grid columns: Sr No, Pallet No, Box No, Box Type, Scan Date/Time, User ID, Delete. Scrolls sideways on PDAs. */
-private val ColSr = 40.dp
-private val ColPallet = 172.dp
-private val ColBox = 150.dp
-private val ColType = 92.dp
-private val ColTime = 140.dp
-private val ColUser = 84.dp
-private val ColDelete = 52.dp
-private val GridMinWidth = ColSr + ColPallet + ColBox + ColType + ColTime + ColUser + ColDelete + 16.dp
+/** Compact sizes: input fields, bottom buttons. */
+private val FieldHeight = 48.dp
+private val ButtonHeight = 42.dp
+private val FocusBorder = Color(0xFFF9A825)
+
+/**
+ * Below this page height (small screen, keyboard open) the fixed layout would leave the grid too little room:
+ * the page scrolls instead, with the grid at [ScrollPageGridHeight].
+ */
+private val MinFixedLayoutHeight = 430.dp
+private val ScrollPageGridHeight = 260.dp
+
+/** Scanned box row height (also the Delete tap target). */
+private val RowHeight = 34.dp
 
 /**
  * Robo > Supplier Boxes: boxes unloaded from an inbound container, put on a pallet.
@@ -187,12 +200,23 @@ fun OffloadingBoxesContent(
         if (vm.pendingExcess != null) focusManager.clearFocus(force = true)
     }
 
-    Column(
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
+    // Fixed screen: header fields, counters and buttons stay put and the grid takes the height left (it alone
+    // scrolls). When that height is too small (small screen, or the keyboard open for Remarks / Container No), the
+    // whole page scrolls instead and the grid gets a fixed height, so no field or button is out of reach.
+    BoxWithConstraints(
+        Modifier
             .fillMaxSize()
             .padding(contentPadding)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .consumeWindowInsets(contentPadding)
+            .imePadding()
+    ) {
+    val scrollPage = maxHeight < MinFixedLayoutHeight
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .then(if (scrollPage) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // Container No can always be typed (on-screen keyboard), as well as scanned.
@@ -205,9 +229,9 @@ fun OffloadingBoxesContent(
                     icon = Icons.Filled.QrCode2,
                     loading = vm.containerStatus == ContainerStatus.CHECKING,
                     readOnly = vm.containerLocked,
-                    supporting = when {
+                    hint = when {
                         vm.containerLocked -> null
-                        vm.containerStatus == ContainerStatus.NOT_FOUND -> "Not found: enter PO No manually"
+                        vm.containerStatus == ContainerStatus.NOT_FOUND -> "Not found: enter PO"
                         else -> null
                     },
                     modifier = modifier.focusRequester(containerFocus)
@@ -238,39 +262,39 @@ fun OffloadingBoxesContent(
                 )
             }
 
+            // Remarks: required before Generate Pallet (legacy rule); saved on the pallet and its boxes, printed on the sticker.
+            val remarks = @Composable { modifier: Modifier ->
+                CompactField(
+                    value = vm.remarks,
+                    onValueChange = vm::onRemarksChange,
+                    label = "Remarks *",
+                    icon = Icons.AutoMirrored.Filled.Notes,
+                    readOnly = vm.containerLocked,
+                    onDone = { focusManager.clearFocus() },
+                    modifier = modifier.focusRequester(remarksFocus)
+                )
+            }
+
             if (maxWidth >= WideLayout) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
-                    container(Modifier.weight(1.4f))
-                    po(Modifier.weight(1.2f))
-                    date(Modifier.weight(1f))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        container(Modifier.weight(1.4f))
+                        po(Modifier.weight(1.2f))
+                        date(Modifier.weight(1f))
+                    }
+                    remarks(Modifier.fillMaxWidth())
                 }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     container(Modifier.fillMaxWidth())
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         po(Modifier.weight(1.25f))
                         date(Modifier.weight(1f))
                     }
+                    remarks(Modifier.fillMaxWidth())
                 }
             }
         }
-
-        // Remarks: required before Generate Pallet (legacy rule); saved on the pallet and its boxes, printed on the sticker.
-        TextField(
-            value = vm.remarks,
-            onValueChange = vm::onRemarksChange,
-            readOnly = vm.containerLocked,
-            label = { Text("Remarks *") },
-            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Notes, contentDescription = null) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, capitalization = KeyboardCapitalization.Characters),
-            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-            shape = FieldShape,
-            colors = fieldColors(),
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusRequester(remarksFocus)
-        )
 
         PalletCard(
             state = vm.palletState,
@@ -299,11 +323,11 @@ fun OffloadingBoxesContent(
                 },
                 icon = Icons.Filled.Inventory2,
                 enabled = vm.containerReady && vm.palletState != PalletState.SAVED,
-                supporting = when {
-                    !vm.containerReady -> "Scan the Container No first"
-                    vm.poSelectionNeeded -> "Select a PO Number first"
-                    vm.palletState == PalletState.NONE -> "Generate the pallet first"
-                    vm.palletState == PalletState.SAVED -> "Pallet saved: New Pallet for the next one"
+                hint = when {
+                    !vm.containerReady -> "Scan Container first"
+                    vm.poSelectionNeeded -> "Select a PO first"
+                    vm.palletState == PalletState.NONE -> "Generate Pallet first"
+                    vm.palletState == PalletState.SAVED -> "Saved: New Pallet next"
                     else -> null
                 },
                 modifier = Modifier
@@ -313,21 +337,21 @@ fun OffloadingBoxesContent(
         }
 
         // Summary: Total unique boxes = Matched + Excess.
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             StatTile("Total", vm.boxes.size, Color.Black, BflYellow.copy(alpha = 0.35f), Modifier.weight(1f))
             StatTile("Matched", vm.normalCount, NormalGreen, NormalGreen.copy(alpha = 0.10f), Modifier.weight(1f))
             StatTile("Excess", vm.excessCount, ExcessOrange, ExcessOrange.copy(alpha = 0.12f), Modifier.weight(1f))
         }
 
+        // The grid takes all the height left; only its rows scroll.
         BoxGrid(
             boxes = vm.boxes,
-            palletNo = vm.palletNo,
             saved = vm.palletState == PalletState.SAVED,
             onRemove = { boxToRemove = it },
-            modifier = Modifier.weight(1f)
+            modifier = if (scrollPage) Modifier.height(ScrollPageGridHeight) else Modifier.weight(1f)
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             val saved = vm.palletState == PalletState.SAVED
             SecondaryActionButton(
                 text = if (saved) "New Pallet" else "Clear",
@@ -340,6 +364,7 @@ fun OffloadingBoxesContent(
                     }
                 },
                 enabled = !vm.saving && !vm.printing,
+                height = ButtonHeight,
                 modifier = Modifier.weight(1f)
             )
             SecondaryActionButton(
@@ -347,6 +372,7 @@ fun OffloadingBoxesContent(
                 icon = Icons.Filled.Print,
                 onClick = { printDialog = false },
                 enabled = vm.canPrint,
+                height = ButtonHeight,
                 modifier = Modifier.weight(1f)
             )
             PrimaryActionButton(
@@ -358,9 +384,11 @@ fun OffloadingBoxesContent(
                 },
                 enabled = vm.palletState == PalletState.PROVISIONAL,
                 loading = vm.saving,
+                height = ButtonHeight,
                 modifier = Modifier.weight(1f)
             )
         }
+    }
     }
 
     vm.pendingExcess?.let { box ->
@@ -473,11 +501,11 @@ private fun PalletCard(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
-                .heightIn(min = 56.dp)
-                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                .heightIn(min = 52.dp)
+                .padding(start = 10.dp, end = 2.dp, top = 3.dp, bottom = 3.dp)
         ) {
-            Icon(Icons.Filled.Layers, contentDescription = null, tint = SubText)
-            Spacer(Modifier.width(10.dp))
+            Icon(Icons.Filled.Layers, contentDescription = null, tint = SubText, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
             if (state == PalletState.NONE) {
                 Button(
                     onClick = onGenerate,
@@ -489,7 +517,7 @@ private fun PalletCard(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(44.dp)
+                        .height(40.dp)
                 ) {
                     if (generating) {
                         CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
@@ -501,32 +529,34 @@ private fun PalletCard(
                 }
             } else {
                 Column(Modifier.weight(1f)) {
+                    // Caption line: state and group, so the card stays two lines high.
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Pallet No", style = MaterialTheme.typography.labelMedium, color = SubText)
-                        Spacer(Modifier.width(8.dp))
+                        Text("Pallet No", style = MaterialTheme.typography.labelSmall, color = SubText)
+                        Spacer(Modifier.width(6.dp))
                         StateChip(state)
+                        if (groupName.isNotBlank()) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                groupName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SubText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
-                    Text(
+                    // Whole pallet number, never cut: the text gets smaller on narrow screens instead.
+                    BasicText(
                         palletNo,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.Black,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, color = Color.Black),
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        autoSize = TextAutoSize.StepBased(minFontSize = 13.sp, maxFontSize = 20.sp)
                     )
-                    if (groupName.isNotBlank()) {
-                        Text(
-                            "Group: $groupName",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SubText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
             }
             if (canReprint) {
-                IconButton(onClick = onReprint, modifier = Modifier.size(48.dp)) {
+                IconButton(onClick = onReprint, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Filled.LocalPrintshop, contentDescription = "Reprint a pallet sticker", tint = Color.Black)
                 }
             }
@@ -538,10 +568,10 @@ private fun PalletCard(
 private fun StateChip(state: PalletState) {
     val (text, color) = when (state) {
         PalletState.SAVED -> "Saved" to NormalGreen
-        else -> "Provisional - confirmed at Save" to ProvisionalAmber
+        else -> "Provisional" to ProvisionalAmber
     }
     Surface(shape = RoundedCornerShape(50), color = color.copy(alpha = 0.12f)) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp, vertical = 0.dp)) {
             if (state == PalletState.SAVED) {
                 Icon(Icons.Filled.Lock, contentDescription = null, tint = color, modifier = Modifier.size(12.dp))
                 Spacer(Modifier.width(3.dp))
@@ -673,7 +703,94 @@ private fun ExcessBoxDialog(boxNo: String, poNo: String, onYes: (String) -> Unit
     }
 }
 
-/** Scan text box with the yellow scan button (as Chute ID); Enter or the button calls [onScan]. */
+/**
+ * Compact input (48 dp instead of the 56 dp Material field): icon, small caption with an optional [hint] on the
+ * same line (no extra supporting line), the value, and an optional [trailing] button. A yellow border shows focus.
+ * Built on BasicTextField, so scanner input (keyboard wedge) and [SoftKeyboardGate] work as with TextField.
+ */
+@Composable
+private fun CompactField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    readOnly: Boolean = false,
+    enabled: Boolean = true,
+    hint: String? = null,
+    placeholder: String? = null,
+    highlight: Boolean = false,
+    focusable: Boolean = true,
+    onDone: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val background = if (highlight) BflYellow.copy(alpha = 0.25f) else Color.White
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        enabled = enabled,
+        readOnly = readOnly,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(
+            color = if (enabled) Color.Black else SubText,
+            fontWeight = FontWeight.Medium
+        ),
+        cursorBrush = SolidColor(Color.Black),
+        // Scanners send Enter after the code.
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, capitalization = KeyboardCapitalization.Characters),
+        keyboardActions = KeyboardActions(onDone = { onDone?.invoke() }),
+        interactionSource = interaction,
+        modifier = modifier.then(if (focusable) Modifier else Modifier.focusProperties { canFocus = false }),
+        decorationBox = { inner ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(FieldHeight)
+                    .background(background, FieldShape)
+                    .border(
+                        width = if (focused && !readOnly) 1.5.dp else 0.dp,
+                        color = if (focused && !readOnly) FocusBorder else Color.Transparent,
+                        shape = FieldShape
+                    )
+                    .padding(start = 10.dp, end = if (trailing != null) 4.dp else 10.dp)
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (enabled) SubText else SubText.copy(alpha = 0.5f),
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, style = MaterialTheme.typography.labelSmall, color = SubText, maxLines = 1)
+                        hint?.let {
+                            Text(
+                                "  ·  $it",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ProvisionalAmber,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Box {
+                        if (value.isEmpty() && placeholder != null) {
+                            Text(placeholder, style = MaterialTheme.typography.bodyMedium, color = SubText, maxLines = 1)
+                        }
+                        inner()
+                    }
+                }
+                trailing?.invoke()
+            }
+        }
+    )
+}
+
+/** Scan field with the yellow scan button (as Chute ID); Enter or the button calls [onScan]. */
 @Composable
 private fun ScanField(
     label: String,
@@ -685,15 +802,20 @@ private fun ScanField(
     loading: Boolean = false,
     enabled: Boolean = true,
     readOnly: Boolean = false,
-    supporting: String? = null
+    hint: String? = null
 ) {
     val active = enabled && !readOnly && !loading
-    TextField(
+    CompactField(
         value = value,
         onValueChange = onValueChange,
-        label = { Text(label) },
-        leadingIcon = { Icon(icon, contentDescription = null) },
-        trailingIcon = {
+        label = label,
+        icon = icon,
+        enabled = enabled,
+        readOnly = readOnly,
+        hint = hint,
+        onDone = { if (active) onScan() },
+        modifier = modifier,
+        trailing = {
             FilledIconButton(
                 onClick = onScan,
                 enabled = active,
@@ -704,9 +826,7 @@ private fun ScanField(
                     disabledContainerColor = Color(0xFFE0E0E0),
                     disabledContentColor = Color(0xFF9E9E9E)
                 ),
-                modifier = Modifier
-                    .padding(end = 6.dp)
-                    .size(36.dp)
+                modifier = Modifier.size(40.dp)
             ) {
                 if (loading) {
                     CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
@@ -714,17 +834,7 @@ private fun ScanField(
                     Icon(Icons.Filled.QrCodeScanner, contentDescription = "Scan", modifier = Modifier.size(20.dp))
                 }
             }
-        },
-        supportingText = supporting?.let { { Text(it, color = SubText) } },
-        enabled = enabled,
-        readOnly = readOnly,
-        singleLine = true,
-        // Scanners send Enter after the code.
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, capitalization = KeyboardCapitalization.Characters),
-        keyboardActions = KeyboardActions(onDone = { if (active) onScan() }),
-        shape = FieldShape,
-        colors = fieldColors(),
-        modifier = modifier
+        }
     )
 }
 
@@ -746,18 +856,14 @@ private fun PoField(
     modifier: Modifier = Modifier
 ) {
     if (options.size <= 1) {
-        TextField(
+        CompactField(
             value = value,
             onValueChange = onValueChange,
+            label = "PO No",
+            icon = Icons.AutoMirrored.Filled.ReceiptLong,
             readOnly = !editable,
-            label = { Text("PO No") },
-            leadingIcon = { Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null) },
-            placeholder = { if (!editable) Text("From container", color = SubText) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, capitalization = KeyboardCapitalization.Characters),
-            keyboardActions = KeyboardActions(onDone = { onDone() }),
-            shape = FieldShape,
-            colors = fieldColors(),
+            placeholder = if (!editable) "From container" else null,
+            onDone = onDone,
             modifier = modifier
         )
         return
@@ -771,22 +877,15 @@ private fun PoField(
         onExpandedChange = { if (pickable) expanded = it },
         modifier = modifier
     ) {
-        TextField(
+        CompactField(
             value = value,
             onValueChange = {},
+            label = if (highlight) "Select PO No *" else "PO No",
+            icon = Icons.AutoMirrored.Filled.ReceiptLong,
             readOnly = true,
-            label = { Text(if (highlight) "Select PO No *" else "PO No") },
-            leadingIcon = { Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null) },
-            placeholder = { Text("${options.size} POs", color = SubText) },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            singleLine = true,
-            shape = FieldShape,
-            colors = TextFieldDefaults.colors(
-                focusedContainerColor = if (highlight) BflYellow.copy(alpha = 0.25f) else Color.White,
-                unfocusedContainerColor = if (highlight) BflYellow.copy(alpha = 0.25f) else Color.White,
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent
-            ),
+            highlight = highlight,
+            placeholder = "${options.size} POs",
+            trailing = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
                 .fillMaxWidth()
                 .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = pickable)
@@ -814,28 +913,16 @@ private fun PoField(
 
 @Composable
 private fun ReadOnlyField(label: String, value: String, icon: ImageVector, modifier: Modifier = Modifier) {
-    TextField(
+    CompactField(
         value = value,
         onValueChange = {},
+        label = label,
+        icon = icon,
         readOnly = true,
-        label = { Text(label) },
-        leadingIcon = { Icon(icon, contentDescription = null) },
-        singleLine = true,
-        shape = FieldShape,
-        colors = fieldColors(),
+        focusable = false,
         modifier = modifier
     )
 }
-
-@Composable
-private fun fieldColors() = TextFieldDefaults.colors(
-    focusedContainerColor = Color.White,
-    unfocusedContainerColor = Color.White,
-    disabledContainerColor = Color.White,
-    focusedIndicatorColor = Color.Transparent,
-    unfocusedIndicatorColor = Color.Transparent,
-    disabledIndicatorColor = Color.Transparent
-)
 
 /**
  * One summary figure (Total / Matched / Excess): a compact one-line pill, number then label.
@@ -847,7 +934,7 @@ private fun StatTile(label: String, value: Int, color: Color, background: Color,
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
         ) {
             Text("$value", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = color, maxLines = 1)
             Spacer(Modifier.width(4.dp))
@@ -863,14 +950,13 @@ private fun StatTile(label: String, value: Int, color: Color, background: Color,
 }
 
 /**
- * Scanned boxes grid (same card look as the other Robo grids): Sr No, Pallet No, Box No, Box Type,
- * Scan Date/Time, User ID, Delete. Newest box on top and highlighted; wider than a PDA screen, so it scrolls
- * sideways. Saved boxes cannot be deleted.
+ * Scanned boxes grid: one compact line per box (Sr, Box No, Box Type, Delete), no column headers. It takes the
+ * height it is given and only its rows scroll; the newest box is on top, highlighted and scrolled into view.
+ * Lazy list, so 100+ boxes stay smooth. Saved boxes show a lock instead of Delete.
  */
 @Composable
 private fun BoxGrid(
     boxes: List<ScannedBox>,
-    palletNo: String,
     saved: Boolean,
     onRemove: (ScannedBox) -> Unit,
     modifier: Modifier = Modifier
@@ -880,7 +966,7 @@ private fun BoxGrid(
     LaunchedEffect(boxes.size) { if (boxes.isNotEmpty()) listState.scrollToItem(0) }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = Color.White,
         shadowElevation = 1.dp,
         modifier = modifier.fillMaxWidth()
@@ -894,7 +980,7 @@ private fun BoxGrid(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(GridHeaderBg)
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             )
 
             if (boxes.isEmpty()) {
@@ -903,76 +989,35 @@ private fun BoxGrid(
                     verticalArrangement = Arrangement.Center,
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    Icon(Icons.Filled.Unarchive, contentDescription = null, tint = Color(0xFFBDBDBD), modifier = Modifier.size(40.dp))
-                    Spacer(Modifier.height(6.dp))
+                    Icon(Icons.Filled.Unarchive, contentDescription = null, tint = Color(0xFFBDBDBD), modifier = Modifier.size(32.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text("No boxes scanned", color = Color.Gray, style = MaterialTheme.typography.bodyMedium)
                 }
                 return@Column
             }
 
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                val gridWidth = if (maxWidth > GridMinWidth) maxWidth else GridMinWidth
-                Column(
-                    Modifier
-                        .fillMaxHeight()
-                        .horizontalScroll(rememberScrollState())
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .width(gridWidth)
-                            .background(ColumnHeaderBg)
-                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
-                    ) {
-                        HeaderCell("Sr", Modifier.width(ColSr))
-                        HeaderCell("Pallet No", Modifier.width(ColPallet))
-                        HeaderCell("Box No", Modifier.weight(1f))
-                        HeaderCell("Box Type", Modifier.width(ColType))
-                        HeaderCell("Scan Date/Time", Modifier.width(ColTime))
-                        HeaderCell("User ID", Modifier.width(ColUser))
-                        HeaderCell(if (saved) "" else "Delete", Modifier.width(ColDelete))
-                    }
-                    HorizontalDivider(color = GridHeaderBg, modifier = Modifier.width(gridWidth))
-
-                    val rows = remember(boxes) { boxes.withIndex().reversed() }
-                    LazyColumn(state = listState, modifier = Modifier
-                        .width(gridWidth)
-                        .fillMaxHeight()) {
-                        items(rows, key = { "${it.value.boxNo}|${it.value.scannedAt}" }) { (index, box) ->
-                            BoxRow(
-                                seq = index + 1,
-                                box = box,
-                                palletNo = palletNo,
-                                saved = saved,
-                                latest = index == boxes.lastIndex,
-                                shaded = index % 2 == 1,
-                                onRemove = { onRemove(box) }
-                            )
-                        }
-                    }
+            val rows = remember(boxes) { boxes.withIndex().reversed() }
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                items(rows, key = { "${it.value.boxNo}|${it.value.scannedAt}" }) { (index, box) ->
+                    BoxRow(
+                        seq = index + 1,
+                        box = box,
+                        saved = saved,
+                        latest = index == boxes.lastIndex,
+                        shaded = index % 2 == 1,
+                        onRemove = { onRemove(box) }
+                    )
                 }
             }
         }
     }
 }
 
-@Composable
-private fun HeaderCell(text: String, modifier: Modifier) {
-    Text(
-        text,
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.Bold,
-        color = SubText,
-        maxLines = 1,
-        modifier = modifier
-    )
-}
-
+/** One box: Sr, Box No (rest of the width), Box Type chip, Delete (34 dp tap target) or a lock when saved. */
 @Composable
 private fun BoxRow(
     seq: Int,
     box: ScannedBox,
-    palletNo: String,
     saved: Boolean,
     latest: Boolean,
     shaded: Boolean,
@@ -982,7 +1027,7 @@ private fun BoxRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .height(RowHeight)
             .background(
                 when {
                     latest -> BflYellow.copy(alpha = 0.22f)
@@ -990,48 +1035,25 @@ private fun BoxRow(
                     else -> Color.White
                 }
             )
-            .padding(start = 12.dp, end = 4.dp)
+            .padding(start = 10.dp, end = 2.dp)
     ) {
-        Text("$seq", style = MaterialTheme.typography.bodyMedium, color = SubText, modifier = Modifier.width(ColSr))
-        Text(
-            palletNo,
-            style = MaterialTheme.typography.bodySmall,
-            color = Color.Black,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(ColPallet)
-        )
+        Text("$seq", style = MaterialTheme.typography.bodySmall, color = SubText, maxLines = 1, modifier = Modifier.width(34.dp))
         Text(
             box.boxNo,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
             color = Color.Black,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        Box(Modifier.width(ColType)) { TypeChip(box.type) }
-        Text(
-            box.scannedAt.format(ScanTimeFormat),
-            style = MaterialTheme.typography.bodySmall,
-            color = SubText,
-            maxLines = 1,
-            modifier = Modifier.width(ColTime)
-        )
-        Text(
-            box.scannedBy,
-            style = MaterialTheme.typography.bodySmall,
-            color = SubText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(ColUser)
-        )
-        Box(Modifier.width(ColDelete), contentAlignment = Alignment.Center) {
+        TypeChip(box.type)
+        Box(Modifier.size(RowHeight), contentAlignment = Alignment.Center) {
             if (saved) {
-                Icon(Icons.Filled.Lock, contentDescription = "Saved", tint = Color(0xFFBDBDBD), modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Lock, contentDescription = "Saved", tint = Color(0xFFBDBDBD), modifier = Modifier.size(16.dp))
             } else {
-                IconButton(onClick = onRemove, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete ${box.boxNo}", tint = DangerRed)
+                IconButton(onClick = onRemove, modifier = Modifier.size(RowHeight)) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete ${box.boxNo}", tint = DangerRed, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -1045,7 +1067,7 @@ private fun TypeChip(type: BoxType) {
     Surface(shape = RoundedCornerShape(50), color = color.copy(alpha = 0.12f)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
         ) {
             Box(
                 Modifier

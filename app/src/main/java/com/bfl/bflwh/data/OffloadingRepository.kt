@@ -273,9 +273,11 @@ object OffloadingRepository {
     private suspend fun saveOnce(req: PalletSaveRequest, user: User): PalletSaveResult {
         val container = req.containerNo
         val result: PalletSaveResult = DbSession.connect().use { conn ->
+            // Session lock, taken before the transaction starts (jTDS opens it only at the first table statement)
+            // and released after commit / rollback; closing the connection releases it too.
+            lockContainer(conn, container)
             conn.autoCommit = false
             try {
-                lockContainer(conn, container)
                 requireAccess(conn, user, MENU_ID, "You have no access to Supplier Boxes")
 
                 // Retried Save (e.g. the reply was lost on Wi-Fi): it is already committed, return it.
@@ -308,6 +310,11 @@ object OffloadingRepository {
             } catch (e: Exception) {
                 runCatching { conn.rollback() }
                 throw mapSaveError(e)
+            } finally {
+                runCatching {
+                    conn.autoCommit = true
+                    unlockContainer(conn, container)
+                }
             }
         }
         if (result.replayed) return result
@@ -315,20 +322,38 @@ object OffloadingRepository {
         return result.copy(verifyProblem = problem)
     }
 
-    /** Container pallet lock, owned by the transaction. Fails (nothing saved) when not granted in time. */
+    private fun lockResource(containerNo: String) = "BFLWH.SupplierPallet.$containerNo"
+
+    /**
+     * Container pallet lock, owned by the session (connection). Fails (nothing saved) when not granted in time.
+     * Not a transaction lock: with autoCommit off jTDS has no open transaction yet at this point, and
+     * sp_getapplock refuses a transaction lock then (-999).
+     */
     private fun lockContainer(conn: Connection, containerNo: String) {
         val code = conn.prepareStatement(
             "declare @r int; " +
-                "exec @r = sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = ?; " +
+                "exec @r = sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = ?; " +
                 "select @r"
         ).use { st ->
-            st.setString(1, "BFLWH.SupplierPallet.$containerNo")
+            st.setString(1, lockResource(containerNo))
             st.setInt(2, LOCK_TIMEOUT_MS)
             firstResult(st) { rs -> if (rs.next()) rs.getInt(1) else -999 }
         }
-        // 0 = granted, 1 = granted after waiting; negative = timeout (-1), cancelled, deadlock or error.
-        if (code < 0) {
-            throw IllegalStateException("Another PDA is saving a pallet of $containerNo, please Save again")
+        // 0 = granted, 1 = granted after waiting; -1 timeout, -2 cancelled, -3 deadlock, -999 error.
+        when {
+            code >= 0 -> Unit
+            code == -1 -> throw IllegalStateException("Another PDA is saving a pallet of $containerNo, please Save again")
+            else -> throw IllegalStateException("Cannot lock container $containerNo for saving (code $code), please Save again")
+        }
+    }
+
+    private fun unlockContainer(conn: Connection, containerNo: String) {
+        conn.prepareStatement(
+            "if applock_mode('public', ?, 'Session') <> 'NoLock' exec sp_releaseapplock @Resource = ?, @LockOwner = 'Session'"
+        ).use { st ->
+            st.setString(1, lockResource(containerNo))
+            st.setString(2, lockResource(containerNo))
+            st.execute()
         }
     }
 

@@ -240,7 +240,7 @@ class OffloadingBoxesViewModel : ViewModel() {
                 palletNo = next
                 palletState = PalletState.PROVISIONAL
                 saveKey = UUID.randomUUID().toString()
-                message = "Pallet $next generated, scan the boxes"
+                message = "Pallet $next generated (provisional, confirmed at Save), scan the boxes"
                 onGenerated()
             } catch (e: Exception) {
                 error = "Cannot generate pallet: ${e.message}"

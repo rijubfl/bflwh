@@ -376,10 +376,10 @@ private fun BottomBar(
         shadowElevation = 8.dp,
         modifier = Modifier
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
             .fillMaxWidth()
     ) {
-        Row(Modifier.padding(3.dp)) {
+        Row(Modifier.padding(2.dp)) {
             listOf(homeItem, profileItem, settingsItem).forEach { item ->
                 BottomBarItem(
                     icon = item.icon,
@@ -413,7 +413,7 @@ private fun RowScope.BottomBarItem(
             .clip(RoundedCornerShape(percent = 50))
             .background(if (selected) Color.White else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(vertical = 4.dp)
+            .padding(vertical = 3.dp)
     ) {
         Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, color = contentColor, maxLines = 1)
