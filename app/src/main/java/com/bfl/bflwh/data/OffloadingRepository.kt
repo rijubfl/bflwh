@@ -278,7 +278,7 @@ object OffloadingRepository {
             lockContainer(conn, container)
             conn.autoCommit = false
             try {
-                requireAccess(conn, user, MENU_ID, "You have no access to Supplier Boxes")
+                requireAccess(conn, user, MENU_ID, "You have no access to Offloading - Supplier Boxes")
 
                 // Retried Save (e.g. the reply was lost on Wi-Fi): it is already committed, return it.
                 loadPallet(conn, "h.SaveKey = ?", req.saveKey)?.let { saved ->
@@ -496,14 +496,14 @@ object OffloadingRepository {
         if (pallet.isEmpty()) throw IllegalStateException("Please enter Pallet No")
         try {
             DbSession.connect().use { conn ->
-                requireAccess(conn, user, MENU_ID, "You have no access to Supplier Boxes")
+                requireAccess(conn, user, MENU_ID, "You have no access to Offloading - Supplier Boxes")
                 val saved = loadPallet(conn, "h.PalletNo = ?", pallet)
-                    ?: throw IllegalStateException("Pallet $pallet is not a saved Supplier Boxes pallet")
+                    ?: throw IllegalStateException("Pallet $pallet is not a saved Offloading - Supplier Boxes pallet")
                 val reprint = saved.printCount > 0
                 if (reprint) {
                     requireAccess(
                         conn, user, REPRINT_PERMISSION,
-                        "Pallet $pallet sticker was already printed. Reprint needs the Supplier Boxes Reprint permission, Please Contact IT"
+                        "Pallet $pallet sticker was already printed. Reprint needs the Offloading - Supplier Boxes Reprint permission, Please Contact IT"
                     )
                 }
                 PrintJob(saved, reprint)

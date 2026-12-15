@@ -46,8 +46,8 @@ class PalletLabelTest {
     }
 
     @Test
-    fun `two copies with a group, one without (legacy rule)`() {
-        assertTrue(PalletLabel.zpl(data()).contains("^PQ2,0,1,Y"))
+    fun `one copy with or without a group`() {
+        assertTrue(PalletLabel.zpl(data()).contains("^PQ1,0,1,Y"))
         val noGroup = PalletLabel.zpl(data(group = ""))
         assertTrue(noGroup.contains("^PQ1,0,1,Y"))
         assertFalse(noGroup.contains("Group:"))

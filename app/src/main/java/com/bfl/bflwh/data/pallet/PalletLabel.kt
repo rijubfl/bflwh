@@ -20,8 +20,8 @@ data class PalletLabelData(
  * "Logistics Pallet" sticker in ZPL. Layout, fonts and positions follow the legacy WMS template
  * (BFLWMS frmUsapalletsProcess.ZebraPalletPrint: 799 x 799 dots = 100 x 100 mm at 203 dpi, Code 128):
  * company header, Container No with the "Logistics Pallet No" caption, barcode, Pallet No in large text,
- * then Group, Remarks, User (and PO No, added on the User line), Build Date. Two copies when there is a Group,
- * one otherwise, as the legacy template.
+ * then Group, Remarks, User (and PO No, added on the User line), Build Date. One copy per print (the legacy
+ * template printed two when there was a Group).
  *
  * Changes from the legacy code: the barcode bar width is chosen so the whole code and its quiet zones fit the label
  * (the legacy fixed width 4 runs off the label for 20-character pallet numbers), long texts are condensed or cut to
@@ -93,12 +93,12 @@ object PalletLabel {
             }
             append(text(MARGIN, 728, 45, 46, "Build Date:"))
             append(text(316, 728, 45, 53, d.buildTime.format(DateTime)))
-            append("^PQ${copies(d)},0,1,Y\n^XZ\n")
+            append("^PQ$COPIES,0,1,Y\n^XZ\n")
         }
     }
 
-    /** Labels per print: 2 when the pallet has a Group, else 1 (legacy template rule). */
-    fun copies(d: PalletLabelData): Int = if (d.groupName.isNotBlank()) 2 else 1
+    /** Labels per print: always 1 (the legacy template printed 2 when the pallet had a Group). */
+    const val COPIES = 1
 
     /** Modules of a Code 128 subset B symbol: start 11 + 11 per character + check 11 + stop 13. */
     fun code128Modules(data: String): Int = 11 * data.length + 35

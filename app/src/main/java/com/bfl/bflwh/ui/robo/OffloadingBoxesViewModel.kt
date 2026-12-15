@@ -404,9 +404,8 @@ class OffloadingBoxesViewModel : ViewModel() {
                 val j = OffloadingRepository.printJob(pallet).also { job = it }
                 val data = j.pallet.labelData()
                 BluetoothPrinter.print(appContext, printer.address, PalletLabel.zpl(data))
-                val copies = PalletLabel.copies(data)
                 message = "Pallet ${j.pallet.palletNo} sticker sent to ${printer.name}" +
-                    (if (copies > 1) " ($copies labels)" else "") + (if (j.reprint) " - reprint" else "")
+                    (if (j.reprint) " - reprint" else "")
                 try {
                     OffloadingRepository.logPrint(j, printerLabel(printer), error = null)
                     if (savedPallet?.offloadId == j.pallet.offloadId) {
