@@ -145,6 +145,14 @@ GO
 --       SELECT HAS_PERMS_BY_NAME('USA.dbo.UsaPallets', 'OBJECT', 'INSERT'), HAS_PERMS_BY_NAME('USA.dbo.KNBBoxes', 'OBJECT', 'INSERT'),
 --              HAS_PERMS_BY_NAME('HODATA.dbo.itemgroup', 'OBJECT', 'SELECT'), HAS_PERMS_BY_NAME('HODATA.dbo.vUSAOrder', 'OBJECT', 'SELECT');
 
+-- 6. Box labels (app 1.10+): the print icon on a saved box prints that box's label (its saved Box No as the barcode).
+--    Box label prints are logged in the same print log, with the Box No; pallet sticker rows keep BoxNo NULL.
+--    Additive only. Until this runs, the label still prints and the PDA shows that the print could not be recorded.
+IF COL_LENGTH('dbo.OffloadingPalletPrintLog', 'BoxNo') IS NULL
+    ALTER TABLE dbo.OffloadingPalletPrintLog ADD BoxNo VARCHAR(50) NULL;
+GO
+-- Rollback of step 6:  ALTER TABLE dbo.OffloadingPalletPrintLog DROP COLUMN BoxNo;
+
 -- Rollback of step 5 (only if the app is rolled back to 1.08 or older; pallets already written to
 -- USA.dbo.UsaPallets / KNBBoxes stay, they are normal pallets):
 --   DROP TABLE dbo.OffloadingPalletPrintLog;

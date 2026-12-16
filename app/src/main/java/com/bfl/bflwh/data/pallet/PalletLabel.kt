@@ -32,12 +32,12 @@ object PalletLabel {
 
     const val WIDTH = 799
     const val HEIGHT = 799
-    private const val MARGIN = 89
-    private const val RIGHT_EDGE = WIDTH - 16
+    internal const val MARGIN = 89
+    internal const val RIGHT_EDGE = WIDTH - 16
 
     /** Barcode height in dots (legacy: 202 = 25 mm) and top position. */
-    private const val BARCODE_HEIGHT = 202
-    private const val BARCODE_TOP = 208
+    internal const val BARCODE_HEIGHT = 202
+    internal const val BARCODE_TOP = 208
 
     /** Code 128 quiet zone: 10 modules on each side. */
     private const val QUIET_MODULES = 10
@@ -45,7 +45,7 @@ object PalletLabel {
     /** Width of an average character of font 0 (condensed) relative to the font width; on the safe side. */
     private const val CHAR_FACTOR = 0.52
 
-    private val DateTime = DateTimeFormatter.ofPattern("dd/MM/yyyy  HH:mm:ss")
+    internal val DateTime = DateTimeFormatter.ofPattern("dd/MM/yyyy  HH:mm:ss")
 
     /**
      * Characters a pallet number has (letters, digits, '-', '/'): all in Code 128 subset B, and none of them is
@@ -133,26 +133,26 @@ object PalletLabel {
     fun estimatedWidth(text: String, fontWidth: Int): Int = (text.length * fontWidth * CHAR_FACTOR).toInt()
 
     /** Font width (from [max] down to [min]) at which [text] fits [available] dots. */
-    private fun fitWidth(text: String, available: Int, max: Int, min: Int): Int {
+    internal fun fitWidth(text: String, available: Int, max: Int, min: Int): Int {
         if (text.isEmpty()) return max
         val fit = (available / (text.length * CHAR_FACTOR)).toInt()
         return fit.coerceIn(min, max)
     }
 
     /** [text] cut (with "..") to what fits [available] dots at [fontWidth]. */
-    private fun cut(text: String, available: Int, fontWidth: Int): String {
+    internal fun cut(text: String, available: Int, fontWidth: Int): String {
         if (estimatedWidth(text, fontWidth) <= available) return text
         val chars = (available / (fontWidth * CHAR_FACTOR)).toInt() - 2
         return text.take(chars.coerceAtLeast(1)) + ".."
     }
 
     /** Value field from [x] to the right edge: condensed down to width 22, then cut. */
-    private fun fitted(x: Int, y: Int, value: String): String {
+    internal fun fitted(x: Int, y: Int, value: String): String {
         val available = RIGHT_EDGE - x
         val width = fitWidth(value, available, 38, 22)
         return text(x, y, 39, width, cut(value, available, width))
     }
 
-    private fun text(x: Int, baseline: Int, height: Int, width: Int, value: String) =
+    internal fun text(x: Int, baseline: Int, height: Int, width: Int, value: String) =
         "^FT$x,$baseline^A0N,$height,$width^FH\\^FD${escape(value)}^FS\n"
 }
