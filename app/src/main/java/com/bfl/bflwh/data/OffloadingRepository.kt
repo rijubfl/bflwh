@@ -569,45 +569,60 @@ object OffloadingRepository {
     }
 
     /**
-     * Box label of one saved box, after the server-side checks: Supplier Boxes access, the pallet is the saved
-     * pallet [offloadId] / [palletNo], and [boxNo] is saved on that pallet both in the scan record and in
-     * USA.dbo.KNBBoxes. A box of another pallet, or one not saved, is refused. Reads only: nothing is written.
-     * Any Supplier Boxes user can print a box label, as often as needed.
+     * Box labels of saved boxes, after the server-side checks: Supplier Boxes access, the pallet is the saved pallet
+     * [offloadId] / [palletNo], and every one of [boxNos] is saved on that pallet both in the scan record and in
+     * USA.dbo.KNBBoxes. If any box is of another pallet or not saved, nothing is printed. Reads only: nothing is
+     * written. Jobs come back in the order of [boxNos], each with the Box No exactly as saved.
+     * Any Supplier Boxes user can print box labels, as often as needed.
      */
-    suspend fun boxPrintJob(offloadId: Int, palletNo: String, boxNo: String): BoxPrintJob = withContext(Dispatchers.IO) {
-        val user = DbSession.user ?: throw IllegalStateException("Not logged in")
-        val box = boxNo.trim()
-        if (box.isEmpty()) throw IllegalStateException("Please select a saved box")
-        try {
-            DbSession.connect().use { conn ->
-                requireAccess(conn, user, MENU_ID, "You have no access to Offloading - Supplier Boxes")
-                val pallet = loadPallet(conn, "h.OffloadId = ?", offloadId)
-                    ?.takeIf { it.palletNo.equals(palletNo.trim(), ignoreCase = true) }
-                    ?: throw IllegalStateException("Pallet ${palletNo.trim()} is not a saved Offloading - Supplier Boxes pallet")
-                val saved = conn.prepareStatement(
-                    "select top 1 d.BoxNo from BFLDATA.dbo.OffloadingBoxDetail d " +
-                        "where d.OffloadId = ? and d.PalletNo = ? and d.BoxNo = ? " +
-                        "and exists (select 1 from USA.dbo.KNBBoxes k where k.palletno = d.PalletNo and k.Boxno = d.BoxNo)"
-                ).use { st ->
-                    st.setInt(1, pallet.offloadId)
-                    st.setString(2, pallet.palletNo)
-                    st.setString(3, box)
-                    st.executeQuery().use { rs -> if (rs.next()) rs.getString(1).orEmpty().trim() else null }
-                } ?: throw IllegalStateException("Box $box is not saved on pallet ${pallet.palletNo}")
-                BoxLabel.boxProblem(saved)?.let { throw IllegalStateException(it) }
-                BoxPrintJob(pallet, saved)
+    suspend fun boxPrintJobs(offloadId: Int, palletNo: String, boxNos: List<String>): List<BoxPrintJob> =
+        withContext(Dispatchers.IO) {
+            val user = DbSession.user ?: throw IllegalStateException("Not logged in")
+            val wanted = boxNos.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.uppercase() }
+            if (wanted.isEmpty()) throw IllegalStateException("Please select at least one saved box")
+            try {
+                DbSession.connect().use { conn ->
+                    requireAccess(conn, user, MENU_ID, "You have no access to Offloading - Supplier Boxes")
+                    val pallet = loadPallet(conn, "h.OffloadId = ?", offloadId)
+                        ?.takeIf { it.palletNo.equals(palletNo.trim(), ignoreCase = true) }
+                        ?: throw IllegalStateException("Pallet ${palletNo.trim()} is not a saved Offloading - Supplier Boxes pallet")
+                    // Upper-case Box No -> Box No as saved, for the boxes saved on this pallet in both tables.
+                    val saved = conn.prepareStatement(
+                        "select d.BoxNo from BFLDATA.dbo.OffloadingBoxDetail d " +
+                            "where d.OffloadId = ? and d.PalletNo = ? " +
+                            "and exists (select 1 from USA.dbo.KNBBoxes k where k.palletno = d.PalletNo and k.Boxno = d.BoxNo)"
+                    ).use { st ->
+                        st.setInt(1, pallet.offloadId)
+                        st.setString(2, pallet.palletNo)
+                        st.executeQuery().use { rs ->
+                            buildMap { while (rs.next()) rs.getString(1).orEmpty().trim().let { put(it.uppercase(), it) } }
+                        }
+                    }
+                    val missing = wanted.filter { it.uppercase() !in saved }
+                    if (missing.isNotEmpty()) {
+                        throw IllegalStateException(
+                            "Not saved on pallet ${pallet.palletNo}: " + missing.take(5).joinToString() +
+                                (if (missing.size > 5) " and ${missing.size - 5} more" else "")
+                        )
+                    }
+                    wanted.map { box ->
+                        val boxNo = saved.getValue(box.uppercase())
+                        BoxLabel.boxProblem(boxNo)?.let { throw IllegalStateException(it) }
+                        BoxPrintJob(pallet, boxNo)
+                    }
+                }
+            } catch (e: SQLException) {
+                throw setupError(e)
             }
-        } catch (e: SQLException) {
-            throw setupError(e)
         }
-    }
 
     /**
-     * Box label print audit: one OffloadingPalletPrintLog row per attempt, with the Box No. IsReprint = the box label
-     * was sent before. The pallet's PrintCount is not changed (it counts pallet stickers only).
+     * Box label print audit: one OffloadingPalletPrintLog row per attempt, with the Box No; [error] null = sent.
+     * IsReprint = that box label was sent before. The pallet's PrintCount is not changed (pallet stickers only).
      */
-    suspend fun logBoxPrint(job: BoxPrintJob, printer: String, error: String?) = withContext(Dispatchers.IO) {
+    suspend fun logBoxPrints(attempts: List<Pair<BoxPrintJob, String?>>, printer: String) = withContext(Dispatchers.IO) {
         val user = DbSession.user ?: return@withContext
+        if (attempts.isEmpty()) return@withContext
         DbSession.connect().use { conn ->
             conn.prepareStatement(
                 "insert into BFLDATA.dbo.OffloadingPalletPrintLog " +
@@ -616,18 +631,21 @@ object OffloadingRepository {
                     "case when exists (select 1 from BFLDATA.dbo.OffloadingPalletPrintLog " +
                     "where OffloadId = ? and BoxNo = ? and Status = 'SENT') then 1 else 0 end, ?, ?, ?"
             ).use { st ->
-                st.setInt(1, job.pallet.offloadId)
-                st.setString(2, job.pallet.palletNo)
-                st.setString(3, job.boxNo)
-                st.setInt(4, user.userId)
-                st.setString(5, user.username)
-                st.setString(6, printer.take(100))
-                st.setInt(7, job.pallet.offloadId)
-                st.setString(8, job.boxNo)
-                st.setString(9, if (error == null) "SENT" else "FAILED")
-                if (error == null) st.setNull(10, java.sql.Types.VARCHAR) else st.setString(10, error.take(500))
-                st.setString(11, DbSession.deviceId)
-                st.executeUpdate()
+                attempts.forEach { (job, error) ->
+                    st.setInt(1, job.pallet.offloadId)
+                    st.setString(2, job.pallet.palletNo)
+                    st.setString(3, job.boxNo)
+                    st.setInt(4, user.userId)
+                    st.setString(5, user.username)
+                    st.setString(6, printer.take(100))
+                    st.setInt(7, job.pallet.offloadId)
+                    st.setString(8, job.boxNo)
+                    st.setString(9, if (error == null) "SENT" else "FAILED")
+                    if (error == null) st.setNull(10, java.sql.Types.VARCHAR) else st.setString(10, error.take(500))
+                    st.setString(11, DbSession.deviceId)
+                    st.addBatch()
+                }
+                st.executeBatch()
             }
         }
     }

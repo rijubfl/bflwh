@@ -6,15 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,10 +13,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,16 +26,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.AddBox
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Layers
@@ -56,7 +55,9 @@ import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -82,8 +83,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -92,6 +95,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bfl.bflwh.data.BluetoothPrinters
 import com.bfl.bflwh.data.OffloadingRepository.BoxType
@@ -167,8 +171,10 @@ fun OffloadingBoxesContent(
     var boxToRemove by remember { mutableStateOf<ScannedBox?>(null) }
     /** Print dialog: null = closed, false = this pallet, true = reprint (any saved pallet). */
     var printDialog by remember { mutableStateOf<Boolean?>(null) }
-    /** Saved box whose label is to be printed (print icon in the Saved Boxes grid), null = closed. */
-    var boxToPrint by remember { mutableStateOf<ScannedBox?>(null) }
+    /** Box label print dialog (print icon on a saved box, or the Print menu), null = closed. */
+    var boxPrint by remember { mutableStateOf<BoxPrintRequest?>(null) }
+    /** Print button menu: Pallet Label, All Box Labels, Selected Box Labels. */
+    var printMenu by remember { mutableStateOf(false) }
 
     fun focusBox() = runCatching { boxFocus.requestFocus() }
     fun focusContainer() = runCatching { containerFocus.requestFocus() }
@@ -351,7 +357,7 @@ fun OffloadingBoxesContent(
             saved = vm.palletState == PalletState.SAVED,
             onRemove = { boxToRemove = it },
             canPrint = vm.canPrintBox,
-            onPrint = { boxToPrint = it },
+            onPrint = { boxPrint = BoxPrintRequest(BoxPrintMode.ONE, listOf(it)) },
             modifier = if (scrollPage) Modifier.height(ScrollPageGridHeight) else Modifier.weight(1f)
         )
 
@@ -371,14 +377,34 @@ fun OffloadingBoxesContent(
                 height = ButtonHeight,
                 modifier = Modifier.weight(1f)
             )
-            SecondaryActionButton(
-                text = "Print",
-                icon = Icons.Filled.Print,
-                onClick = { printDialog = false },
-                enabled = vm.canPrint,
-                height = ButtonHeight,
-                modifier = Modifier.weight(1f)
-            )
+            // Print: menu with the pallet label, all box labels or selected box labels (saved pallet only).
+            Box(Modifier.weight(1f)) {
+                SecondaryActionButton(
+                    text = vm.printProgress?.let { "Printing $it" } ?: "Print",
+                    icon = Icons.Filled.Print,
+                    onClick = { printMenu = true },
+                    enabled = vm.canPrint,
+                    height = ButtonHeight,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                DropdownMenu(expanded = printMenu, onDismissRequest = { printMenu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Print Pallet Label") },
+                        leadingIcon = { Icon(Icons.Filled.Layers, contentDescription = null) },
+                        onClick = { printMenu = false; printDialog = false }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Print All Box Labels (${vm.boxes.size})") },
+                        leadingIcon = { Icon(Icons.Filled.Inventory2, contentDescription = null) },
+                        onClick = { printMenu = false; boxPrint = BoxPrintRequest(BoxPrintMode.ALL, vm.boxes) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Print Selected Box Labels") },
+                        leadingIcon = { Icon(Icons.Filled.Checklist, contentDescription = null) },
+                        onClick = { printMenu = false; boxPrint = BoxPrintRequest(BoxPrintMode.SELECTED, vm.boxes) }
+                    )
+                }
+            }
             PrimaryActionButton(
                 text = "Save",
                 icon = Icons.Filled.Save,
@@ -481,17 +507,18 @@ fun OffloadingBoxesContent(
         )
     }
 
-    // Label of one saved box: its saved Box No, nothing new is generated or saved.
-    boxToPrint?.let { box ->
+    // Box labels (one, all or selected saved boxes): their saved Box No, nothing new is generated or saved.
+    boxPrint?.let { request ->
         PrintDialog(
             reprint = false,
             palletNo = vm.savedPallet?.palletNo.orEmpty(),
-            boxNo = box.boxNo,
-            onPrint = { printer, _ ->
-                boxToPrint = null
-                vm.printBox(context, printer, box)
+            boxRequest = request,
+            onPrint = { _, _ -> },
+            onPrintBoxes = { printer, boxes ->
+                boxPrint = null
+                vm.printBoxes(context, printer, boxes)
             },
-            onDismiss = { boxToPrint = null }
+            onDismiss = { boxPrint = null }
         )
     }
 
@@ -601,16 +628,22 @@ private fun StateChip(state: PalletState) {
 
 /**
  * Print Pallet Sticker: Bluetooth printer (remembered) and, for a reprint, the Pallet No to print (scan or type).
- * With [boxNo]: Print Box Label of that saved box of pallet [palletNo]. The data is always read from the saved pallet.
+ * With [boxRequest]: box labels of saved boxes of pallet [palletNo] (one, all, or the ones ticked in the list),
+ * sent to [onPrintBoxes]. The data is always read from the saved pallet.
  */
 @Composable
 private fun PrintDialog(
     reprint: Boolean,
     palletNo: String,
-    boxNo: String? = null,
+    boxRequest: BoxPrintRequest? = null,
     onPrint: (PairedPrinter, String) -> Unit,
+    onPrintBoxes: (PairedPrinter, List<ScannedBox>) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
+    /** Ticked boxes (Selected mode starts with none; the other modes print every box of the request). */
+    var ticked by remember {
+        mutableStateOf(if (boxRequest?.mode == BoxPrintMode.SELECTED) emptySet() else boxRequest?.boxes?.map { it.boxNo }?.toSet().orEmpty())
+    }
     val context = LocalContext.current
     val settings = remember { SettingsStore(context) }
     var printers by remember { mutableStateOf(BluetoothPrinters.paired(context)) }
@@ -631,33 +664,45 @@ private fun PrintDialog(
 
     BflDialog(
         title = when {
-            boxNo != null -> "Print Box Label"
+            boxRequest != null -> boxRequest.mode.title
             reprint -> "Reprint Pallet Sticker"
             else -> "Print Pallet Sticker"
         },
         message = when {
-            boxNo != null -> "Box $boxNo\nPallet $palletNo"
+            boxRequest?.mode == BoxPrintMode.ONE -> "Box ${boxRequest.boxes.firstOrNull()?.boxNo.orEmpty()}\nPallet $palletNo"
+            boxRequest?.mode == BoxPrintMode.ALL -> "${boxRequest.boxes.size} box labels, one per box\nPallet $palletNo"
+            boxRequest != null -> "Pallet $palletNo\nTick the boxes to print."
             reprint -> "Scan or enter the saved Pallet No."
             else -> "Pallet $palletNo"
         },
         kind = DialogKind.Question,
         icon = Icons.Filled.Print,
-        confirmText = "Print",
+        confirmText = if (boxRequest != null && ticked.size > 1) "Print ${ticked.size}" else "Print",
         dismissText = "Cancel",
         onConfirm = {
             val printer = selected
             problem = when {
                 printer == null -> "Please select a printer"
-                pallet.isBlank() -> "Please enter Pallet No"
+                boxRequest != null && ticked.isEmpty() -> "Please select at least one box"
+                boxRequest == null && pallet.isBlank() -> "Please enter Pallet No"
                 else -> null
             }
             if (printer != null && problem == null) {
                 settings.printerAddress = printer.address
-                onPrint(printer, pallet.trim().uppercase())
+                if (boxRequest != null) onPrintBoxes(printer, boxRequest.boxes.filter { it.boxNo in ticked })
+                else onPrint(printer, pallet.trim().uppercase())
             }
         },
         onDismiss = onDismiss
     ) {
+        if (boxRequest?.mode == BoxPrintMode.SELECTED) {
+            BoxChecklist(
+                boxes = boxRequest.boxes,
+                ticked = ticked,
+                onTicked = { ticked = it; problem = null }
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         if (reprint) {
             TextField(
                 value = pallet,
@@ -692,6 +737,66 @@ private fun PrintDialog(
         problem?.let {
             Spacer(Modifier.height(6.dp))
             Text(it, color = DangerRed, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Which box labels the print dialog prints. */
+private enum class BoxPrintMode(val title: String) {
+    /** Print icon on one saved box. */
+    ONE("Print Box Label"),
+    ALL("Print All Box Labels"),
+    /** The user ticks the boxes in the dialog. */
+    SELECTED("Print Selected Box Labels")
+}
+
+/** Box label print dialog request: [boxes] = the box (ONE) or the pallet's saved boxes (ALL / SELECTED). */
+private data class BoxPrintRequest(val mode: BoxPrintMode, val boxes: List<ScannedBox>)
+
+/** Saved boxes to tick for Print Selected Box Labels: Select all, then one line per box (Sr, Box No, type). */
+@Composable
+private fun BoxChecklist(boxes: List<ScannedBox>, ticked: Set<String>, onTicked: (Set<String>) -> Unit) {
+    val all = boxes.map { it.boxNo }.toSet()
+    Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFFF5F5F5), modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .toggleable(value = ticked == all, onValueChange = { onTicked(if (it) all else emptySet()) })
+                    .padding(end = 10.dp)
+            ) {
+                Checkbox(checked = ticked == all, onCheckedChange = null, modifier = Modifier.size(40.dp))
+                Text("Select all", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("${ticked.size} of ${boxes.size}", style = MaterialTheme.typography.bodySmall, color = SubText)
+            }
+            HorizontalDivider()
+            LazyColumn(Modifier.heightIn(max = 220.dp)) {
+                items(boxes.withIndex().toList(), key = { it.value.boxNo }) { (index, box) ->
+                    val checked = box.boxNo in ticked
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .toggleable(
+                                value = checked,
+                                onValueChange = { onTicked(if (it) ticked + box.boxNo else ticked - box.boxNo) }
+                            )
+                            .padding(end = 10.dp)
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = null, modifier = Modifier.size(40.dp))
+                        Text("${index + 1}", style = MaterialTheme.typography.bodySmall, color = SubText, modifier = Modifier.width(28.dp))
+                        Text(
+                            box.boxNo,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TypeChip(box.type)
+                    }
+                }
+            }
         }
     }
 }

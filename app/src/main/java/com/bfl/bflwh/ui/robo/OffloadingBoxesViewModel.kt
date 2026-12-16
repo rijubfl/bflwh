@@ -428,39 +428,66 @@ class OffloadingBoxesViewModel : ViewModel() {
     /** A saved box's label can be printed: the pallet is saved and nothing else is printing. */
     val canPrintBox: Boolean get() = palletState == PalletState.SAVED && savedPallet != null && !printing
 
+    /** Box labels being printed: "3/10" while a batch prints, null otherwise. */
+    var printProgress by mutableStateOf<String?>(null)
+        private set
+
     /**
-     * Prints the label of one saved box of this pallet, with its saved Box No (nothing is generated or saved).
-     * The server checks again that the box is saved on this pallet. A failed print can simply be tried again.
+     * Prints the labels of [selected] saved boxes of this pallet (one box, all of them or a selection), one label per
+     * box in scan order, with their saved Box No (nothing is generated or saved). The server checks first that every
+     * box is saved on this pallet. Labels are sent one by one: on a printer error the rest is not sent, and the
+     * message says which boxes were printed, so the others can be printed again.
      */
-    fun printBox(context: Context, printer: PairedPrinter, box: ScannedBox) {
+    fun printBoxes(context: Context, printer: PairedPrinter, selected: List<ScannedBox>) {
         if (printing) return
         val pallet = savedPallet
         if (palletState != PalletState.SAVED || pallet == null) {
             error = "Save the pallet before printing box labels"
             return
         }
-        if (boxes.none { it.boxNo == box.boxNo }) {
-            error = "Box ${box.boxNo} is not on pallet ${pallet.palletNo}"
-            return
+        val wanted = selected.map { it.boxNo }.toSet()
+        val toPrint = boxes.filter { it.boxNo in wanted }
+        when {
+            toPrint.isEmpty() -> { error = "Please select at least one box"; return }
+            toPrint.size < wanted.size -> { error = "Some selected boxes are not on pallet ${pallet.palletNo}"; return }
         }
         printing = true
         val appContext = context.applicationContext
         viewModelScope.launch {
-            var job: OffloadingRepository.BoxPrintJob? = null
+            val attempts = mutableListOf<Pair<OffloadingRepository.BoxPrintJob, String?>>()
             try {
-                val j = OffloadingRepository.boxPrintJob(pallet.offloadId, pallet.palletNo, box.boxNo).also { job = it }
-                BluetoothPrinter.print(appContext, printer.address, BoxLabel.zpl(j.labelData()))
-                message = "Box ${j.boxNo} label sent to ${printer.name}"
-                try {
-                    OffloadingRepository.logBoxPrint(j, printerLabel(printer), error = null)
-                } catch (e: Exception) {
-                    error = "Label sent, but the print could not be recorded: ${e.message}"
+                val jobs = OffloadingRepository.boxPrintJobs(pallet.offloadId, pallet.palletNo, toPrint.map { it.boxNo })
+                for ((i, job) in jobs.withIndex()) {
+                    if (jobs.size > 1) printProgress = "${i + 1}/${jobs.size}"
+                    try {
+                        BluetoothPrinter.print(appContext, printer.address, BoxLabel.zpl(job.labelData()))
+                        attempts += job to null
+                    } catch (e: Exception) {
+                        attempts += job to (e.message ?: "Error")
+                        val sent = attempts.count { it.second == null }
+                        error = if (jobs.size == 1) "Cannot print box label: ${e.message}"
+                        else "Printed $sent of ${jobs.size} box labels. Stopped at box ${job.boxNo}: ${e.message}\n" +
+                            "Print the remaining boxes again."
+                        break
+                    }
+                }
+                val sent = attempts.count { it.second == null }
+                if (sent == jobs.size) {
+                    message = if (sent == 1) "Box ${jobs.first().boxNo} label sent to ${printer.name}"
+                    else "$sent box labels sent to ${printer.name}"
                 }
             } catch (e: Exception) {
-                error = "Cannot print box label: ${e.message}"
-                job?.let { j -> runCatching { OffloadingRepository.logBoxPrint(j, printerLabel(printer), e.message ?: "Error") } }
+                error = "Cannot print box labels: ${e.message}"
             } finally {
+                printProgress = null
                 printing = false
+            }
+            if (attempts.isNotEmpty()) {
+                try {
+                    OffloadingRepository.logBoxPrints(attempts, printerLabel(printer))
+                } catch (e: Exception) {
+                    if (error == null) error = "Labels sent, but the prints could not be recorded: ${e.message}"
+                }
             }
         }
     }
