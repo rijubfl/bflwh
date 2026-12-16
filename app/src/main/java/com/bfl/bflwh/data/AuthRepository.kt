@@ -13,7 +13,14 @@ data class User(
     /** pdausers.PrntName. */
     val userPrinterName: String = "",
     /** pdausers.UserAllowMixCategoryBuild ('Y' / 'N'). */
-    val allowMixCategoryBuild: Boolean = false
+    val allowMixCategoryBuild: Boolean = false,
+    /**
+     * pdausers.mainuserid: the user's fabsmain.dbo.[user] id, which the legacy WMS writes to USA.dbo.UsaPallets /
+     * KNBBoxes.userid (0 = not linked).
+     */
+    val mainUserId: Int = 0,
+    /** fabsmain.dbo.[user].username of [mainUserId] (the "User" on legacy pallet stickers), "" when not linked. */
+    val mainUserName: String = ""
 )
 
 /** Abstraction over authentication so the UI does not care where users come from. */

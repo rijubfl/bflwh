@@ -18,12 +18,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.bfl.bflwh.ui.theme.BflButtonYellow
 
 /** Shared page-action button style (as on Serialization's Clear / Save): 46 dp high, 6 dp corners, icon + label. */
 private val ActionShape = RoundedCornerShape(6.dp)
-private val ActionHeight = 46.dp
+internal val ActionHeight = 46.dp
 
 /** Main action (Save, Open Zone...): yellow, raised. Shows a spinner instead of the icon while [loading]. */
 @Composable
@@ -33,7 +34,9 @@ fun PrimaryActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    loading: Boolean = false
+    loading: Boolean = false,
+    /** Button height; 46 dp by default, compact screens pass less (min 40 dp touch height). */
+    height: Dp = ActionHeight
 ) {
     Button(
         onClick = onClick,
@@ -42,7 +45,7 @@ fun PrimaryActionButton(
         shape = ActionShape,
         elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp, pressedElevation = 1.dp),
         contentPadding = PaddingValues(horizontal = 8.dp),
-        modifier = modifier.height(ActionHeight)
+        modifier = modifier.height(height)
     ) {
         if (loading) {
             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.Black)
@@ -61,7 +64,8 @@ fun SecondaryActionButton(
     icon: ImageVector,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    height: Dp = ActionHeight
 ) {
     OutlinedButton(
         onClick = onClick,
@@ -70,7 +74,7 @@ fun SecondaryActionButton(
         border = BorderStroke(1.dp, Color.Black.copy(alpha = if (enabled) 0.6f else 0.2f)),
         shape = ActionShape,
         contentPadding = PaddingValues(horizontal = 8.dp),
-        modifier = modifier.height(ActionHeight)
+        modifier = modifier.height(height)
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(6.dp))

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AllInbox
 import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -80,6 +81,7 @@ import com.bfl.bflwh.data.db.DbSession
 import com.bfl.bflwh.ui.profile.ProfileContent
 import com.bfl.bflwh.ui.robo.ChuteConfigurationContent
 import com.bfl.bflwh.ui.robo.OffloadingBoxesContent
+import com.bfl.bflwh.ui.robo.SupplierBoxesMultipleContent
 import com.bfl.bflwh.ui.settings.SettingsContent
 import com.bfl.bflwh.ui.theme.BflWhTheme
 import com.bfl.bflwh.ui.theme.BflYellow
@@ -95,9 +97,10 @@ object MenuIds {
     const val ROBO_CHECK_IN_OUT = "robo_check_in_out"
     const val ROBO_AUTO_BUILDING = "robo_auto_building"
     const val ROBO_OFFLOADING_BOXES = "robo_offloading_boxes"
+    const val ROBO_SUPPLIER_BOXES_MULTIPLE = "robo_supplier_boxes_multiple"
 
     val withScreens = setOf(
-        PROFILE, SETTINGS, ROBO_CHUTE_CONFIG, ROBO_OFFLOADING_BOXES
+        PROFILE, SETTINGS, ROBO_CHUTE_CONFIG, ROBO_OFFLOADING_BOXES, ROBO_SUPPLIER_BOXES_MULTIPLE
     )
 }
 
@@ -127,7 +130,8 @@ private val menuSections = listOf(
             MenuItem(MenuIds.ROBO_CHUTE_CONFIG, "Chute Configuration", Icons.Filled.ViewColumn),
             MenuItem(MenuIds.ROBO_CHECK_IN_OUT, "Check IN / OUT", Icons.Filled.SwapHoriz),
             MenuItem(MenuIds.ROBO_AUTO_BUILDING, "Auto Building", Icons.Filled.AutoMode),
-            MenuItem(MenuIds.ROBO_OFFLOADING_BOXES, "Supplier Boxes", Icons.Filled.Unarchive, accessId = "nav_offloading_boxes")
+            MenuItem(MenuIds.ROBO_OFFLOADING_BOXES, "Offloading - Supplier Boxes", Icons.Filled.Unarchive, accessId = "nav_offloading_boxes"),
+            MenuItem(MenuIds.ROBO_SUPPLIER_BOXES_MULTIPLE, "Supplier Boxes Multiple", Icons.Filled.AllInbox, accessId = "nav_supplier_boxes_multiple")
         )
     )
 )
@@ -224,6 +228,7 @@ fun HomeScreen(
                 MenuIds.SETTINGS -> SettingsContent(contentPadding = padding)
                 MenuIds.ROBO_CHUTE_CONFIG -> ChuteConfigurationContent(contentPadding = padding)
                 MenuIds.ROBO_OFFLOADING_BOXES -> OffloadingBoxesContent(contentPadding = padding)
+                MenuIds.ROBO_SUPPLIER_BOXES_MULTIPLE -> SupplierBoxesMultipleContent(contentPadding = padding)
                 else -> HomeContent(
                     sections = sections,
                     onItemClick = onMenuClick,
@@ -371,10 +376,10 @@ private fun BottomBar(
         shadowElevation = 8.dp,
         modifier = Modifier
             .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
             .fillMaxWidth()
     ) {
-        Row(Modifier.padding(3.dp)) {
+        Row(Modifier.padding(2.dp)) {
             listOf(homeItem, profileItem, settingsItem).forEach { item ->
                 BottomBarItem(
                     icon = item.icon,
@@ -408,7 +413,7 @@ private fun RowScope.BottomBarItem(
             .clip(RoundedCornerShape(percent = 50))
             .background(if (selected) Color.White else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(vertical = 4.dp)
+            .padding(vertical = 3.dp)
     ) {
         Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, color = contentColor, maxLines = 1)
