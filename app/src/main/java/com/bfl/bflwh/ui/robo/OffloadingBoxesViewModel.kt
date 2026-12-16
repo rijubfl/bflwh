@@ -12,6 +12,7 @@ import com.bfl.bflwh.data.OffloadingRepository.BoxType
 import com.bfl.bflwh.data.OffloadingRepository.ScannedBox
 import com.bfl.bflwh.data.PairedPrinter
 import com.bfl.bflwh.data.db.DbSession
+import com.bfl.bflwh.data.pallet.BoxLabel
 import com.bfl.bflwh.data.pallet.PalletLabel
 import com.bfl.bflwh.data.pallet.PalletNumbers
 import com.bfl.bflwh.data.print.BluetoothPrinter
@@ -418,6 +419,46 @@ class OffloadingBoxesViewModel : ViewModel() {
             } catch (e: Exception) {
                 error = "Cannot print: ${e.message}"
                 job?.let { j -> runCatching { OffloadingRepository.logPrint(j, printerLabel(printer), e.message ?: "Error") } }
+            } finally {
+                printing = false
+            }
+        }
+    }
+
+    /** A saved box's label can be printed: the pallet is saved and nothing else is printing. */
+    val canPrintBox: Boolean get() = palletState == PalletState.SAVED && savedPallet != null && !printing
+
+    /**
+     * Prints the label of one saved box of this pallet, with its saved Box No (nothing is generated or saved).
+     * The server checks again that the box is saved on this pallet. A failed print can simply be tried again.
+     */
+    fun printBox(context: Context, printer: PairedPrinter, box: ScannedBox) {
+        if (printing) return
+        val pallet = savedPallet
+        if (palletState != PalletState.SAVED || pallet == null) {
+            error = "Save the pallet before printing box labels"
+            return
+        }
+        if (boxes.none { it.boxNo == box.boxNo }) {
+            error = "Box ${box.boxNo} is not on pallet ${pallet.palletNo}"
+            return
+        }
+        printing = true
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            var job: OffloadingRepository.BoxPrintJob? = null
+            try {
+                val j = OffloadingRepository.boxPrintJob(pallet.offloadId, pallet.palletNo, box.boxNo).also { job = it }
+                BluetoothPrinter.print(appContext, printer.address, BoxLabel.zpl(j.labelData()))
+                message = "Box ${j.boxNo} label sent to ${printer.name}"
+                try {
+                    OffloadingRepository.logBoxPrint(j, printerLabel(printer), error = null)
+                } catch (e: Exception) {
+                    error = "Label sent, but the print could not be recorded: ${e.message}"
+                }
+            } catch (e: Exception) {
+                error = "Cannot print box label: ${e.message}"
+                job?.let { j -> runCatching { OffloadingRepository.logBoxPrint(j, printerLabel(printer), e.message ?: "Error") } }
             } finally {
                 printing = false
             }

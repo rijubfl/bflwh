@@ -167,6 +167,8 @@ fun OffloadingBoxesContent(
     var boxToRemove by remember { mutableStateOf<ScannedBox?>(null) }
     /** Print dialog: null = closed, false = this pallet, true = reprint (any saved pallet). */
     var printDialog by remember { mutableStateOf<Boolean?>(null) }
+    /** Saved box whose label is to be printed (print icon in the Saved Boxes grid), null = closed. */
+    var boxToPrint by remember { mutableStateOf<ScannedBox?>(null) }
 
     fun focusBox() = runCatching { boxFocus.requestFocus() }
     fun focusContainer() = runCatching { containerFocus.requestFocus() }
@@ -348,6 +350,8 @@ fun OffloadingBoxesContent(
             boxes = vm.boxes,
             saved = vm.palletState == PalletState.SAVED,
             onRemove = { boxToRemove = it },
+            canPrint = vm.canPrintBox,
+            onPrint = { boxToPrint = it },
             modifier = if (scrollPage) Modifier.height(ScrollPageGridHeight) else Modifier.weight(1f)
         )
 
@@ -477,6 +481,20 @@ fun OffloadingBoxesContent(
         )
     }
 
+    // Label of one saved box: its saved Box No, nothing new is generated or saved.
+    boxToPrint?.let { box ->
+        PrintDialog(
+            reprint = false,
+            palletNo = vm.savedPallet?.palletNo.orEmpty(),
+            boxNo = box.boxNo,
+            onPrint = { printer, _ ->
+                boxToPrint = null
+                vm.printBox(context, printer, box)
+            },
+            onDismiss = { boxToPrint = null }
+        )
+    }
+
     // Same as the other Robo pages: red toast with the alert tone / vibration for warnings, green for success.
     MessageToast(message = vm.error, onDismiss = { vm.error = null })
     if (vm.error == null) MessageToast(message = vm.message, onDismiss = { vm.message = null }, color = ToastGreen, alert = false)
@@ -583,12 +601,13 @@ private fun StateChip(state: PalletState) {
 
 /**
  * Print Pallet Sticker: Bluetooth printer (remembered) and, for a reprint, the Pallet No to print (scan or type).
- * The sticker data is always read from the saved pallet.
+ * With [boxNo]: Print Box Label of that saved box of pallet [palletNo]. The data is always read from the saved pallet.
  */
 @Composable
 private fun PrintDialog(
     reprint: Boolean,
     palletNo: String,
+    boxNo: String? = null,
     onPrint: (PairedPrinter, String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -611,8 +630,16 @@ private fun PrintDialog(
     }
 
     BflDialog(
-        title = if (reprint) "Reprint Pallet Sticker" else "Print Pallet Sticker",
-        message = if (reprint) "Scan or enter the saved Pallet No." else "Pallet $palletNo",
+        title = when {
+            boxNo != null -> "Print Box Label"
+            reprint -> "Reprint Pallet Sticker"
+            else -> "Print Pallet Sticker"
+        },
+        message = when {
+            boxNo != null -> "Box $boxNo\nPallet $palletNo"
+            reprint -> "Scan or enter the saved Pallet No."
+            else -> "Pallet $palletNo"
+        },
         kind = DialogKind.Question,
         icon = Icons.Filled.Print,
         confirmText = "Print",
@@ -959,6 +986,8 @@ private fun BoxGrid(
     boxes: List<ScannedBox>,
     saved: Boolean,
     onRemove: (ScannedBox) -> Unit,
+    canPrint: Boolean,
+    onPrint: (ScannedBox) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -1005,7 +1034,9 @@ private fun BoxGrid(
                         saved = saved,
                         latest = index == boxes.lastIndex,
                         shaded = index % 2 == 1,
-                        onRemove = { onRemove(box) }
+                        onRemove = { onRemove(box) },
+                        canPrint = canPrint,
+                        onPrint = { onPrint(box) }
                     )
                 }
             }
@@ -1013,7 +1044,10 @@ private fun BoxGrid(
     }
 }
 
-/** One box: Sr, Box No (rest of the width), Box Type chip, Delete (34 dp tap target) or a lock when saved. */
+/**
+ * One box: Sr, Box No (rest of the width), Box Type chip, Delete (34 dp tap target); when saved, Print box label
+ * (34 dp tap target) and the lock.
+ */
 @Composable
 private fun BoxRow(
     seq: Int,
@@ -1021,7 +1055,9 @@ private fun BoxRow(
     saved: Boolean,
     latest: Boolean,
     shaded: Boolean,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    canPrint: Boolean,
+    onPrint: () -> Unit
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1048,7 +1084,17 @@ private fun BoxRow(
             modifier = Modifier.weight(1f)
         )
         TypeChip(box.type)
-        Box(Modifier.size(RowHeight), contentAlignment = Alignment.Center) {
+        if (saved) {
+            IconButton(onClick = onPrint, enabled = canPrint, modifier = Modifier.size(RowHeight)) {
+                Icon(
+                    Icons.Filled.Print,
+                    contentDescription = "Print label ${box.boxNo}",
+                    tint = if (canPrint) Color.Black else Color(0xFFBDBDBD),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Box(Modifier.size(if (saved) 20.dp else RowHeight), contentAlignment = Alignment.Center) {
             if (saved) {
                 Icon(Icons.Filled.Lock, contentDescription = "Saved", tint = Color(0xFFBDBDBD), modifier = Modifier.size(16.dp))
             } else {
