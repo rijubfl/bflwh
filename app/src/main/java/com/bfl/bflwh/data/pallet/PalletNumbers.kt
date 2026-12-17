@@ -70,6 +70,39 @@ object PalletNumbers {
     fun nextSequence(existingPalletNos: Iterable<String>): Int =
         (existingPalletNos.mapNotNull(::sequenceOf).maxOrNull() ?: 0) + 1
 
+    /**
+     * Scanned pallet sticker = the generated [palletNo]: compared after trimming surrounding whitespace and upper-casing
+     * (pallet numbers are upper-case letters, digits, '-' and '/'); every '-', '/' and zero must match.
+     */
+    fun matchesScan(scanned: String, palletNo: String): Boolean =
+        palletNo.isNotBlank() && normalize(scanned) == normalize(palletNo)
+
+    /**
+     * Generated box number for sequence [seq] of [palletNo]: `<PalletNo>/<seq>`, at least 3 digits, never cut
+     * (AEINT7859-523012/001/001, …/999, …/1000), as the legacy WMS box numbers in USA.dbo.KNBBoxes.
+     */
+    fun formatBox(palletNo: String, seq: Int): String {
+        require(seq >= 1) { "Box sequence must be 1 or more" }
+        return "${normalize(palletNo)}/${seq.toString().padStart(3, '0')}"
+    }
+
+    /**
+     * Sequence of [boxNo] as a generated box of [palletNo]: the digits after `<PalletNo>/`, or null when the box is not
+     * of that form (a supplier box number, a box of another pallet, extra '/' parts).
+     */
+    fun boxSequenceOf(palletNo: String, boxNo: String): Int? {
+        val prefix = normalize(palletNo) + "/"
+        val box = normalize(boxNo)
+        if (prefix.length < 2 || !box.startsWith(prefix)) return null
+        val digits = box.substring(prefix.length)
+        if (digits.isEmpty() || !digits.all { it in '0'..'9' }) return null
+        return digits.trimStart('0').ifEmpty { "0" }.toIntOrNull()
+    }
+
+    /** Next box sequence of [palletNo] after the box numbers that already use it (saved, scanned or generated). */
+    fun nextBoxSequence(palletNo: String, existingBoxNos: Iterable<String>): Int =
+        (existingBoxNos.mapNotNull { boxSequenceOf(palletNo, it) }.maxOrNull() ?: 0) + 1
+
     /** Why [palletNo] cannot be saved, or null when it fits every table it goes to. */
     fun palletProblem(palletNo: String): String? =
         if (palletNo.length > MAX_PALLET_LENGTH) {

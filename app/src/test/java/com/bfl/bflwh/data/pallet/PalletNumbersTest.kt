@@ -1,8 +1,10 @@
 package com.bfl.bflwh.data.pallet
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PalletNumbersTest {
@@ -68,6 +70,45 @@ class PalletNumbersTest {
     fun `pallet must fit KNBBoxes palletno varchar 20`() {
         assertNull(PalletNumbers.palletProblem("AEINT9140-488040/999"))  // 20 characters
         assertNotNull(PalletNumbers.palletProblem("AEINT9140-488040/1000")) // 21: refused, never cut
+    }
+
+    @Test
+    fun `pallet scan must match the generated number exactly`() {
+        assertTrue(PalletNumbers.matchesScan("AEINT7859-523012/001", "AEINT7859-523012/001"))
+        assertTrue(PalletNumbers.matchesScan("  aeint7859-523012/001\r\n", "AEINT7859-523012/001")) // scanner suffix
+        assertFalse(PalletNumbers.matchesScan("AEINT7859-523012/01", "AEINT7859-523012/001"))      // zero dropped
+        assertFalse(PalletNumbers.matchesScan("AEINT7859523012/001", "AEINT7859-523012/001"))      // hyphen dropped
+        assertFalse(PalletNumbers.matchesScan("AEINT7859-523012/002", "AEINT7859-523012/001"))
+        assertFalse(PalletNumbers.matchesScan("AEINT7859-523012/001/001", "AEINT7859-523012/001")) // a box label
+        assertFalse(PalletNumbers.matchesScan("", ""))
+    }
+
+    @Test
+    fun `generated box numbers are pallet slash seq`() {
+        assertEquals("AEINT7859-523012/001/001", PalletNumbers.formatBox("AEINT7859-523012/001", 1))
+        assertEquals("AEINT7859-523012/001/027", PalletNumbers.formatBox("AEINT7859-523012/001", 27))
+        assertEquals("AEINT7859-523012/001/1000", PalletNumbers.formatBox("AEINT7859-523012/001", 1000))
+    }
+
+    @Test
+    fun `box sequence counts only boxes of that pallet`() {
+        val pallet = "AEINT9140-488040/027"
+        assertEquals(8, PalletNumbers.boxSequenceOf(pallet, "AEINT9140-488040/027/008"))
+        assertNull(PalletNumbers.boxSequenceOf(pallet, "AEINT9140-488040/027"))        // the pallet itself
+        assertNull(PalletNumbers.boxSequenceOf(pallet, "AEINT9140-488040/028/008"))    // other pallet
+        assertNull(PalletNumbers.boxSequenceOf(pallet, "AEINT9140-488040/0271/008"))   // other pallet, longer suffix
+        assertNull(PalletNumbers.boxSequenceOf(pallet, "AEINT9140-488040/027/008/1"))  // extra part
+        assertNull(PalletNumbers.boxSequenceOf(pallet, "12345"))                       // supplier box
+        val existing = listOf("AEINT9140-488040/027/001", "AEINT9140-488040/027/009", "AEINT9140-488040/028/050", "77")
+        assertEquals(10, PalletNumbers.nextBoxSequence(pallet, existing))
+        assertEquals(1, PalletNumbers.nextBoxSequence(pallet, emptyList()))
+        assertEquals(1000, PalletNumbers.nextBoxSequence(pallet, listOf("AEINT9140-488040/027/999")))
+    }
+
+    @Test
+    fun `generated box fits KNBBoxes Boxno varchar 35`() {
+        // Longest pallet (20) + "/1000" = 25 characters.
+        assertTrue(PalletNumbers.formatBox("AEINT9140-488040/999", 1000).length <= PalletNumbers.MAX_BOX_LENGTH)
     }
 
     @Test(expected = IllegalArgumentException::class)

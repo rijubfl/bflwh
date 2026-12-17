@@ -8,7 +8,10 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bfl.bflwh.data.OffloadingRepository
+import com.bfl.bflwh.data.OffloadingRepository.BoxSource
 import com.bfl.bflwh.data.OffloadingRepository.BoxType
+import com.bfl.bflwh.data.OffloadingRepository.GeneratedBox
+import com.bfl.bflwh.data.OffloadingRepository.ReservedBox
 import com.bfl.bflwh.data.OffloadingRepository.ScannedBox
 import com.bfl.bflwh.data.PairedPrinter
 import com.bfl.bflwh.data.db.DbSession
@@ -36,14 +39,18 @@ enum class ContainerStatus {
 enum class PalletState {
     /** No pallet yet: Generate Pallet. */
     NONE,
-    /** Generated: the number shown is the next free one, allocated for good at Save. Boxes can be scanned. */
-    PROVISIONAL,
-    /** Saved: boxes are read-only, the sticker can be printed; New Pallet starts the next one. */
+    /** Reserved: print its sticker, stick it on the pallet and scan it. Boxes cannot be scanned yet. */
+    RESERVED,
+    /** The printed sticker was scanned back: boxes can be scanned and box stickers generated. */
+    VERIFIED,
+    /** Saved: boxes are read-only, labels can be printed again; New Pallet starts the next one. */
     SAVED
 }
 
 /**
- * Robo > Supplier Boxes scan session: Container > PO > Remarks > Generate Pallet > scan boxes > Save > Print.
+ * Robo > Supplier Boxes scan session: Container > PO > Remarks > Generate Pallet > Print Pallet Sticker >
+ * Scan Pallet No > scan boxes (and Generate / print / scan stickers for boxes without one) > Save.
+ * Generate, print and scan write nothing operational: UsaPallets, KNBBoxes and the scan record are written at Save.
  * Kept in a ViewModel (scoped to Home), so unsaved scans survive rotation, a visit to another menu and a failed
  * Save; they are lost only on Clear, New Pallet or Logout.
  */
@@ -62,7 +69,9 @@ class OffloadingBoxesViewModel : ViewModel() {
     private var expectedBoxes: Map<String, Set<String>> = emptyMap()
     /** Box key -> pallet, for boxes of this container already saved (KNBBoxes): refused at scan. */
     private var savedBoxes: Map<String, String> = emptyMap()
-    /** Group the pallet gets (shown only; Save reads it again). */
+    /** Box key -> pallet of the Box Nos generated for this container (other pallets' labels are refused at scan). */
+    private var reservedBoxes: Map<String, ReservedBox> = emptyMap()
+    /** Group the pallet gets (shown only; the reservation holds it). */
     var groupName by mutableStateOf("")
         private set
     var remarks by mutableStateOf("")
@@ -76,11 +85,27 @@ class OffloadingBoxesViewModel : ViewModel() {
         private set
     var generating by mutableStateOf(false)
         private set
+    /** Pallet sticker labels sent to a printer (before Save): 0 = not printed yet, the scan is refused. */
+    var palletPrintCount by mutableStateOf(0)
+        private set
+    /** Scan Pallet No field. */
+    var palletScan by mutableStateOf("")
+        private set
+    var verifying by mutableStateOf(false)
+        private set
     /** Saved pallet (state SAVED), as read back from the database. */
     var savedPallet by mutableStateOf<OffloadingRepository.SavedPallet?>(null)
         private set
-    /** Request id of the pallet being saved: made at Generate, reused by every Save retry, dropped once saved. */
+    /** Session id of the pallet: made at Generate, the reservation's key, reused by every Save retry. */
     private var saveKey: String? = null
+
+    /** Box Nos generated for this pallet (Generate Box Stickers), in sequence order, with their print count. */
+    var generatedBoxes by mutableStateOf<List<GeneratedBox>>(emptyList())
+        private set
+    var generatingBoxes by mutableStateOf(false)
+        private set
+    /** Request id of the box sticker batch being generated: a retry after a lost reply makes no new numbers. */
+    private var boxBatchKey: Pair<Int, String>? = null
 
     var boxNo by mutableStateOf("")
         private set
@@ -105,6 +130,17 @@ class OffloadingBoxesViewModel : ViewModel() {
     val normalCount: Int get() = boxes.count { it.type == BoxType.NORMAL }
     val excessCount: Int get() = boxes.count { it.type == BoxType.EXCESS }
 
+    /** Generated labels of this pallet that are still open (not cancelled). */
+    private val openGenerated: List<GeneratedBox> get() = generatedBoxes.filter { it.status == "OPEN" || palletState == PalletState.SAVED }
+    val generatedCount: Int get() = openGenerated.size
+    val generatedScannedCount: Int get() = boxes.count { it.source == BoxSource.GENERATED }
+    /** Generated labels not scanned (printed or not): not on the pallet, not counted, not saved. */
+    val pendingGenerated: List<String>
+        get() {
+            val scanned = boxes.filter { it.source == BoxSource.GENERATED }.map { it.boxNo }.toSet()
+            return openGenerated.map { it.boxNo }.filter { it !in scanned }
+        }
+
     /** Container is set and looked up. */
     val containerReady: Boolean
         get() = containerStatus == ContainerStatus.FOUND || containerStatus == ContainerStatus.NOT_FOUND
@@ -124,10 +160,14 @@ class OffloadingBoxesViewModel : ViewModel() {
     val canGenerate: Boolean
         get() = containerReady && !poSelectionNeeded && palletState == PalletState.NONE && !generating
 
-    /** Boxes can be scanned: a generated, unsaved pallet. */
-    val canScanBoxes: Boolean
-        get() = palletState == PalletState.PROVISIONAL && containerReady && !poSelectionNeeded
+    /** A reserved, unsaved pallet (its sticker can be printed). */
+    val palletOpen: Boolean get() = palletState == PalletState.RESERVED || palletState == PalletState.VERIFIED
 
+    /** Boxes can be scanned: the pallet sticker was printed and scanned back. */
+    val canScanBoxes: Boolean
+        get() = palletState == PalletState.VERIFIED && containerReady && !poSelectionNeeded
+
+    /** Print menu of a saved pallet (pallet label, box labels). */
     val canPrint: Boolean get() = palletState == PalletState.SAVED && savedPallet != null && !printing
 
     /** Users with the reprint permission (checked again on the server when printing). */
@@ -138,8 +178,8 @@ class OffloadingBoxesViewModel : ViewModel() {
         get() = containerNo.isNotBlank() || poNo.isNotBlank() || remarks.isNotBlank() || boxes.isNotEmpty() ||
             palletState != PalletState.NONE
 
-    /** Unsaved scans that Clear would drop. */
-    val hasUnsavedBoxes: Boolean get() = palletState != PalletState.SAVED && boxes.isNotEmpty()
+    /** A reserved pallet or scans that Clear would discard. */
+    val hasUnsavedPallet: Boolean get() = palletOpen || (palletState != PalletState.SAVED && boxes.isNotEmpty())
 
     /** Page opened: Entry Date is today's date unless a scan session is already running. */
     fun onPageLoad() {
@@ -158,6 +198,7 @@ class OffloadingBoxesViewModel : ViewModel() {
         poOptions = emptyList()
         expectedBoxes = emptyMap()
         savedBoxes = emptyMap()
+        reservedBoxes = emptyMap()
         groupName = ""
     }
 
@@ -176,6 +217,7 @@ class OffloadingBoxesViewModel : ViewModel() {
                 val info = OffloadingRepository.containerInfo(scanned)
                 if (containerNo != scanned) return@launch // edited while checking
                 savedBoxes = info.savedBoxes
+                reservedBoxes = info.reservedBoxes
                 groupName = info.groupName
                 if (!info.found) {
                     expectedBoxes = emptyMap()
@@ -218,6 +260,10 @@ class OffloadingBoxesViewModel : ViewModel() {
         boxNo = value
     }
 
+    fun onPalletScanChange(value: String) {
+        palletScan = value
+    }
+
     /** Why Generate Pallet cannot run yet, or null. */
     fun generateProblem(): String? = when {
         !containerReady -> "Please scan Container No first"
@@ -227,21 +273,34 @@ class OffloadingBoxesViewModel : ViewModel() {
         else -> PalletNumbers.containerProblem(containerNo) ?: PalletNumbers.poProblem(poNo)
     }
 
-    /** Generate Pallet: shows the container's next Pallet No (not reserved; allocated for good at Save). */
+    /**
+     * Generate Pallet: reserves the container's next Pallet No for this session (nothing operational is written).
+     * An open pallet of this user / device / container / PO is taken up again (app closed before Save).
+     */
     fun generatePallet(onGenerated: () -> Unit) {
         if (generating) return
         generateProblem()?.let { error = it; return }
         generating = true
         val container = containerNo
         val po = PalletNumbers.normalize(poNo)
+        val key = saveKey ?: UUID.randomUUID().toString().also { saveKey = it }
         viewModelScope.launch {
             try {
-                val next = OffloadingRepository.previewPalletNo(container, po)
-                poNo = po
-                palletNo = next
-                palletState = PalletState.PROVISIONAL
-                saveKey = UUID.randomUUID().toString()
-                message = "Pallet $next generated (provisional, confirmed at Save), scan the boxes"
+                val r = OffloadingRepository.reservePallet(container, po, remarks, key)
+                saveKey = r.sessionKey
+                poNo = r.poNo
+                remarks = r.remarks
+                if (r.groupName.isNotBlank()) groupName = r.groupName
+                palletNo = r.palletNo
+                palletPrintCount = r.printCount
+                generatedBoxes = r.boxes
+                palletScan = ""
+                palletState = if (r.verified) PalletState.VERIFIED else PalletState.RESERVED
+                message = when {
+                    r.resumed && r.verified -> "Open pallet ${r.palletNo} taken up again (verified), scan the boxes"
+                    r.resumed -> "Open pallet ${r.palletNo} taken up again. Print its sticker if needed, then scan it"
+                    else -> "Pallet ${r.palletNo} reserved. Print the pallet sticker"
+                }
                 onGenerated()
             } catch (e: Exception) {
                 error = "Cannot generate pallet: ${e.message}"
@@ -251,18 +310,197 @@ class OffloadingBoxesViewModel : ViewModel() {
         }
     }
 
+    /** Print Pallet Sticker (before Save): label data from the reservation; a second print needs the reprint permission. */
+    fun printPalletSticker(context: Context, printer: PairedPrinter, onDone: () -> Unit = {}) {
+        if (printing) return
+        val key = saveKey
+        if (!palletOpen || key == null) {
+            error = "Please Generate Pallet first"
+            return
+        }
+        printing = true
+        val appContext = context.applicationContext
+        val pallet = palletNo
+        viewModelScope.launch {
+            var reprint = false
+            var checked = false
+            var sent = false
+            try {
+                val r = OffloadingRepository.reservedPalletPrint(pallet, key)
+                checked = true
+                reprint = r.printCount > 0
+                BluetoothPrinter.print(appContext, printer.address, PalletLabel.zpl(r.labelData()))
+                sent = true
+                palletPrintCount = r.printCount + 1
+                message = "Pallet $pallet sticker sent to ${printer.name}" + (if (reprint) " - reprint" else "") +
+                    (if (palletState == PalletState.RESERVED) ". Stick it on the pallet and scan it" else "")
+                onDone()
+            } catch (e: Exception) {
+                error = "Cannot print: ${e.message}"
+            } finally {
+                printing = false
+            }
+            // Audit (sent or failed after the checks passed); the sticker counts as printed only when sent.
+            if (!checked) return@launch
+            try {
+                OffloadingRepository.logReservedPrints(
+                    pallet, listOf(Triple(null, reprint, if (sent) null else (error ?: "Error"))), printerLabel(printer)
+                )
+            } catch (e: Exception) {
+                if (sent) error = "Sticker sent, but the print could not be recorded: ${e.message}"
+            }
+        }
+    }
+
     /**
-     * Box scanned / Enter / add button. Refused without a generated pallet, when blank, already scanned or already
-     * saved for this container. Under the selected PO -> Matched; not under it -> asks to add it as Excess
+     * Scan Pallet No: the scanned sticker must be the generated Pallet No exactly; then the server confirms the
+     * reservation (open, printed, number not taken) and box scanning starts. A mismatch keeps box scanning disabled.
+     */
+    fun verifyPallet(onVerified: () -> Unit) {
+        if (verifying) return
+        val scanned = palletScan
+        val key = saveKey
+        when {
+            palletState == PalletState.VERIFIED -> { error = "Pallet $palletNo is already verified"; return }
+            palletState != PalletState.RESERVED || key == null -> { error = "Please Generate Pallet first"; return }
+            scanned.isBlank() -> { error = "Please scan the pallet sticker"; return }
+            !PalletNumbers.matchesScan(scanned, palletNo) -> {
+                palletScan = ""
+                error = "Invalid Pallet No. Please scan the generated pallet sticker."
+                return
+            }
+            palletPrintCount <= 0 -> { palletScan = ""; error = "Please print the pallet sticker first"; return }
+        }
+        verifying = true
+        val pallet = palletNo
+        viewModelScope.launch {
+            try {
+                OffloadingRepository.verifyPallet(pallet, key!!)
+                palletState = PalletState.VERIFIED
+                palletScan = ""
+                message = "Pallet verified successfully. You can now scan boxes."
+                onVerified()
+            } catch (e: Exception) {
+                palletScan = ""
+                error = "Cannot verify pallet: ${e.message}"
+            } finally {
+                verifying = false
+            }
+        }
+    }
+
+    /** Why Generate Box Stickers cannot run, or null. */
+    fun boxStickerProblem(count: Int?): String? = when {
+        palletState != PalletState.VERIFIED -> "Please scan the pallet sticker first"
+        count == null || count < 1 -> "Please enter the number of boxes (1 or more)"
+        count > OffloadingRepository.MAX_BOX_STICKERS_PER_BATCH ->
+            "At most ${OffloadingRepository.MAX_BOX_STICKERS_PER_BATCH} box stickers at a time"
+        else -> null
+    }
+
+    /**
+     * Generate Box Stickers: [count] new Box Nos for the verified pallet (reserved, not scanned: they are added to
+     * the grid only when their printed label is scanned). A retry of the same count after an error reuses the request
+     * id, so a lost reply never doubles the numbers.
+     */
+    fun generateBoxStickers(count: Int, onGenerated: (List<String>) -> Unit = {}) {
+        if (generatingBoxes) return
+        boxStickerProblem(count)?.let { error = it; return }
+        val key = saveKey ?: return
+        val batch = boxBatchKey?.takeIf { it.first == count }?.second ?: UUID.randomUUID().toString()
+        boxBatchKey = count to batch
+        generatingBoxes = true
+        val before = generatedBoxes.map { it.boxNo }.toSet()
+        viewModelScope.launch {
+            try {
+                val all = OffloadingRepository.generateBoxes(containerNo, palletNo, key, count, batch)
+                generatedBoxes = all
+                boxBatchKey = null
+                val added = all.map { it.boxNo }.filter { it !in before }
+                message = if (added.isEmpty()) "Box stickers already generated" else
+                    "${added.size} box sticker(s) generated: ${added.first()}" + (if (added.size > 1) " to ${added.last()}" else "")
+                onGenerated(added)
+            } catch (e: Exception) {
+                error = "Cannot generate box stickers: ${e.message}"
+            } finally {
+                generatingBoxes = false
+            }
+        }
+    }
+
+    /**
+     * Prints generated labels [boxNos] of the open pallet (same Box Nos on every reprint), one by one; on a printer
+     * error the rest is not sent and the message says how many were sent. Nothing is added to the grid.
+     */
+    fun printGeneratedLabels(context: Context, printer: PairedPrinter, boxNos: List<String>) {
+        if (printing) return
+        val key = saveKey
+        if (!palletOpen || key == null) {
+            error = "Please Generate Pallet first"
+            return
+        }
+        if (boxNos.isEmpty()) {
+            error = "Please select at least one generated label"
+            return
+        }
+        printing = true
+        val appContext = context.applicationContext
+        val pallet = palletNo
+        viewModelScope.launch {
+            val attempts = mutableListOf<Triple<String?, Boolean, String?>>()
+            try {
+                val (r, labels) = OffloadingRepository.generatedBoxPrints(pallet, key, boxNos)
+                for ((i, label) in labels.withIndex()) {
+                    if (labels.size > 1) printProgress = "${i + 1}/${labels.size}"
+                    try {
+                        BluetoothPrinter.print(appContext, printer.address, BoxLabel.zpl(r.boxLabelData(label.boxNo)))
+                        attempts += Triple(label.boxNo, label.printCount > 0, null)
+                    } catch (e: Exception) {
+                        attempts += Triple(label.boxNo, label.printCount > 0, e.message ?: "Error")
+                        val sent = attempts.count { it.third == null }
+                        error = if (labels.size == 1) "Cannot print box label: ${e.message}"
+                        else "Printed $sent of ${labels.size} box labels. Stopped at ${label.boxNo}: ${e.message}\n" +
+                            "Print the remaining labels again."
+                        break
+                    }
+                }
+                val sentBoxes = attempts.filter { it.third == null }.mapNotNull { it.first }.toSet()
+                generatedBoxes = generatedBoxes.map { if (it.boxNo in sentBoxes) it.copy(printCount = it.printCount + 1) else it }
+                if (sentBoxes.size == labels.size) {
+                    message = if (labels.size == 1) "Box ${labels.first().boxNo} label sent to ${printer.name}. Stick it on and scan it"
+                    else "${labels.size} box labels sent to ${printer.name}. Stick them on and scan each box"
+                }
+            } catch (e: Exception) {
+                error = "Cannot print box labels: ${e.message}"
+            } finally {
+                printProgress = null
+                printing = false
+            }
+            if (attempts.isNotEmpty()) {
+                try {
+                    OffloadingRepository.logReservedPrints(pallet, attempts, printerLabel(printer))
+                } catch (e: Exception) {
+                    if (error == null) error = "Labels sent, but the prints could not be recorded: ${e.message}"
+                }
+            }
+        }
+    }
+
+    /**
+     * Box scanned / Enter / add button. Refused until the pallet sticker is verified, when blank, already scanned,
+     * already saved, or a generated label of another pallet. A generated label of this pallet is added as Generated
+     * (it was made for a box of this PO). Under the selected PO -> Matched; not under it -> asks to add it as Excess
      * ([pendingExcess]). Container not found -> Matched (cannot be checked).
      */
     fun addBox() {
+        // Only surrounding whitespace / scanner suffix is dropped; '-', '/', zeros are kept.
         val box = boxNo.trim().uppercase()
         boxNo = ""
         when {
             !containerReady -> { error = "Please scan Container No first"; return }
             poSelectionNeeded -> { error = "Please select a PO Number."; return }
             palletState == PalletState.NONE -> { error = "Please Generate Pallet first"; return }
+            palletState == PalletState.RESERVED -> { error = "Please print and scan the pallet sticker first"; return }
             palletState == PalletState.SAVED -> { error = "Pallet $palletNo is saved. Press New Pallet for the next one"; return }
             box.isEmpty() -> { error = "Please scan Box No"; return }
         }
@@ -271,11 +509,29 @@ class OffloadingBoxesViewModel : ViewModel() {
         // The scanner sent the same code twice: ignore the repeat quietly.
         if (last != null && last.first == key && SystemClock.elapsedRealtime() - last.second < DOUBLE_SCAN_MS) return
         when {
+            PalletNumbers.matchesScan(box, palletNo) -> { error = "This is the pallet sticker. Please scan a Box No"; return }
             isScanned(box) -> { error = "Box $box is already scanned"; return }
             box.length > PalletNumbers.MAX_BOX_LENGTH -> { error = "Box No $box is too long"; return }
         }
         savedBoxes[key]?.let { pallet ->
             error = if (pallet.isBlank()) "Box $box is already saved" else "Box $box is already saved on pallet $pallet"
+            return
+        }
+        val generated = generatedBoxes.firstOrNull { it.boxNo == box }
+        if (generated != null) {
+            when {
+                generated.status != "OPEN" -> { error = "Box label $box is ${generated.status.lowercase()}, do not use it"; return }
+                generated.printCount <= 0 -> { error = "Box label $box is not printed yet. Print it first"; return }
+            }
+            accept(ScannedBox(box, LocalDateTime.now(), BoxType.NORMAL, scannedBy = currentUser(), source = BoxSource.GENERATED))
+            return
+        }
+        reservedBoxes[key]?.takeIf { it.palletNo != palletNo }?.let {
+            error = "Box $box is a label generated for pallet ${it.palletNo}"
+            return
+        }
+        if (PalletNumbers.boxSequenceOf(palletNo, box) != null) {
+            error = "Box $box is not a generated label of this pallet. Use Generate Box Stickers"
             return
         }
         val expected = expectedBoxes[poNo]
@@ -290,7 +546,7 @@ class OffloadingBoxesViewModel : ViewModel() {
     fun confirmExcess(reason: String) {
         val box = pendingExcess ?: return
         pendingExcess = null
-        if (isScanned(box) || palletState != PalletState.PROVISIONAL) return
+        if (isScanned(box) || palletState != PalletState.VERIFIED) return
         accept(
             ScannedBox(
                 boxNo = box,
@@ -313,7 +569,10 @@ class OffloadingBoxesViewModel : ViewModel() {
         pendingExcess = null
     }
 
-    /** Deletes an unsaved box (saved boxes cannot be deleted here). */
+    /**
+     * Deletes an unsaved scan (saved boxes cannot be deleted here). A generated label stays generated (pending):
+     * it can be scanned again.
+     */
     fun removeBox(box: ScannedBox) {
         if (palletState == PalletState.SAVED) return
         boxes = boxes - box
@@ -335,6 +594,7 @@ class OffloadingBoxesViewModel : ViewModel() {
         !containerReady -> "Please scan Container No first"
         poSelectionNeeded -> "Please select a PO Number."
         palletState == PalletState.NONE -> "Please Generate Pallet first"
+        palletState == PalletState.RESERVED -> "Please print and scan the pallet sticker first"
         palletState == PalletState.SAVED -> "Pallet $palletNo is already saved"
         remarks.isBlank() -> "Please enter Remarks"
         boxes.isEmpty() -> "Please scan at least one Box No"
@@ -342,21 +602,22 @@ class OffloadingBoxesViewModel : ViewModel() {
     }
 
     /**
-     * Save: the pallet and its boxes in one transaction. On success the saved Pallet No (which can differ from the
-     * generated one when another PDA saved that number first) is shown and Print is enabled. On failure nothing is
-     * saved and the scans stay, so Save can be pressed again (same request id: never saved twice).
+     * Save: the verified pallet (its reserved number) and its scanned boxes in one transaction. Generated labels not
+     * scanned are cancelled only with [cancelPendingLabels] (the user confirmed); else the server refuses. On failure
+     * nothing is saved and the scans stay, so Save can be pressed again (same request id: never saved twice).
      */
-    fun save(onSaved: () -> Unit) {
+    fun save(cancelPendingLabels: Boolean, onSaved: () -> Unit) {
         if (saving) return
         saveProblem()?.let { error = it; return }
-        val key = saveKey ?: UUID.randomUUID().toString().also { saveKey = it }
+        val key = saveKey ?: run { error = "Please Generate Pallet first"; return }
         saving = true
-        val generated = palletNo
         viewModelScope.launch {
             try {
                 val result = OffloadingRepository.savePallet(
                     OffloadingRepository.PalletSaveRequest(
                         saveKey = key,
+                        palletNo = palletNo,
+                        cancelPendingLabels = cancelPendingLabels,
                         containerNo = containerNo,
                         poNo = poNo,
                         remarks = remarks,
@@ -371,11 +632,14 @@ class OffloadingBoxesViewModel : ViewModel() {
                 palletState = PalletState.SAVED
                 saveKey = null
                 savedBoxes = savedBoxes + boxes.associate { boxKey(it.boxNo) to pallet.palletNo }
+                val scannedLabels = boxes.filter { it.source == BoxSource.GENERATED }.map { it.boxNo }.toSet()
+                val cancelled = generatedBoxes.count { it.status == "OPEN" && it.boxNo !in scannedLabels }
+                generatedBoxes = generatedBoxes.filter { it.boxNo in scannedLabels }
                 message = buildString {
                     append(if (result.replayed) "Pallet ${pallet.palletNo} was already saved" else "Pallet ${pallet.palletNo} saved")
                     append(" with ${pallet.boxCount} boxes")
                     if (pallet.excessCount > 0) append(" (${pallet.excessCount} excess)")
-                    if (pallet.palletNo != generated) append(".\n$generated was taken meanwhile, the pallet got the next number")
+                    if (cancelled > 0 && !result.replayed) append(".\n$cancelled unscanned generated label(s) cancelled")
                 }
                 result.verifyProblem?.let { error = it }
                 onSaved()
@@ -383,6 +647,8 @@ class OffloadingBoxesViewModel : ViewModel() {
                 // Saved meanwhile (e.g. by another PDA): refuse them at scan too from now on.
                 savedBoxes = savedBoxes + e.conflicts.mapKeys { boxKey(it.key) }
                 error = "Cannot save: ${e.message}"
+            } catch (e: OffloadingRepository.PendingLabelsException) {
+                error = "Cannot save: ${e.message}. Scan them or confirm to cancel them"
             } catch (e: Exception) {
                 error = "Cannot save: ${e.message}"
             } finally {
@@ -428,7 +694,7 @@ class OffloadingBoxesViewModel : ViewModel() {
     /** A saved box's label can be printed: the pallet is saved and nothing else is printing. */
     val canPrintBox: Boolean get() = palletState == PalletState.SAVED && savedPallet != null && !printing
 
-    /** Box labels being printed: "3/10" while a batch prints, null otherwise. */
+    /** Labels being printed: "3/10" while a batch prints, null otherwise. */
     var printProgress by mutableStateOf<String?>(null)
         private set
 
@@ -501,17 +767,39 @@ class OffloadingBoxesViewModel : ViewModel() {
         pendingExcess = null
         palletNo = ""
         palletState = PalletState.NONE
+        palletPrintCount = 0
+        palletScan = ""
+        generatedBoxes = emptyList()
+        boxBatchKey = null
         savedPallet = null
         saveKey = null
         lastAccepted = null
         entryDate = LocalDate.now()
     }
 
+    /**
+     * Clear: discards the unsaved pallet. Its reservation (and generated labels) is cancelled on the server; the
+     * numbers are never given out again. Saved data is never touched. If the server cannot be reached the screen is
+     * still cleared: the reservation stays open and is taken up again by the next Generate of the same container / PO.
+     */
     fun clear() {
+        val open = palletOpen
+        val pallet = palletNo
+        val key = saveKey
         newPallet()
         containerNo = ""
         resetPo()
         remarks = ""
+        if (open && key != null) {
+            viewModelScope.launch {
+                try {
+                    OffloadingRepository.cancelReservation(pallet, key)
+                    message = "Pallet $pallet discarded. Remove its sticker if printed"
+                } catch (e: Exception) {
+                    error = "Cleared, but pallet $pallet could not be cancelled on the server: ${e.message}"
+                }
+            }
+        }
     }
 
     private companion object {
