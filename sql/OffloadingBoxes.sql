@@ -153,6 +153,106 @@ IF COL_LENGTH('dbo.OffloadingPalletPrintLog', 'BoxNo') IS NULL
 GO
 -- Rollback of step 6:  ALTER TABLE dbo.OffloadingPalletPrintLog DROP COLUMN BoxNo;
 
+-- 7. Print and verify the pallet before Save, generated box stickers (app 1.11+).
+--    Flow: Generate Pallet reserves the Pallet No -> its sticker is printed -> the printed sticker is scanned to verify
+--    the pallet -> boxes are scanned; boxes without a sticker get generated Box Nos (<PalletNo>/001, /002 ...) that
+--    are printed, stuck on and scanned -> Save. Generate, Print and Scan write ONLY to the reservation and print log
+--    tables below: USA.dbo.UsaPallets, USA.dbo.KNBBoxes and OffloadingBoxHeader / Detail are written at Save only,
+--    in one transaction that also marks the reservations SAVED.
+--    A reserved number is never given out again, whatever its status (its sticker may be printed): the next number is
+--    taken after the highest one in UsaPallets / KNBBoxes, the scan record AND these tables. Additive only.
+--    Status: OPEN = in progress on a PDA, SAVED = saved by Save, CANCELLED = discarded (Clear, or pending box labels
+--    cancelled at Save), EXPIRED = set by IT for abandoned OPEN rows (see the query at the end). Rows are kept.
+IF OBJECT_ID('dbo.OffloadingPalletReservation', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OffloadingPalletReservation (
+        PalletNo      VARCHAR(30)  NOT NULL CONSTRAINT PK_OffloadingPalletReservation PRIMARY KEY,
+        ContNo        VARCHAR(50)  NOT NULL,
+        PONo          VARCHAR(50)  NOT NULL CONSTRAINT DF_OffloadingPalletReservation_PONo DEFAULT (''),
+        Seq           INT          NOT NULL,
+        GroupName     VARCHAR(100) NULL,
+        Remarks       VARCHAR(250) NOT NULL,
+        Status        VARCHAR(10)  NOT NULL CONSTRAINT DF_OffloadingPalletReservation_Status DEFAULT ('OPEN'),
+        SessionKey    VARCHAR(36)  NOT NULL,               -- = OffloadingBoxHeader.SaveKey of the Save
+        UserId        INT          NOT NULL,               -- pdausers.userid
+        UserName      VARCHAR(50)  NOT NULL,
+        MainUserId    INT          NULL,                   -- fabsmain user id (sticker "User")
+        DeviceId      VARCHAR(64)  NOT NULL,
+        ReservedOn    DATETIME     NOT NULL CONSTRAINT DF_OffloadingPalletReservation_ReservedOn DEFAULT (GETDATE()),
+        PrintCount    INT          NOT NULL CONSTRAINT DF_OffloadingPalletReservation_PrintCount DEFAULT (0),
+        LastPrintedOn DATETIME     NULL,
+        VerifiedOn    DATETIME     NULL,                   -- printed sticker scanned back on the PDA
+        OffloadId     INT          NULL
+            CONSTRAINT FK_OffloadingPalletReservation_Header REFERENCES dbo.OffloadingBoxHeader (OffloadId),
+        ClosedOn      DATETIME     NULL,                   -- SAVED / CANCELLED / EXPIRED time
+        ClosedBy      VARCHAR(50)  NULL
+    );
+    CREATE INDEX IX_OffloadingPalletReservation_ContNo ON dbo.OffloadingPalletReservation (ContNo);
+    CREATE INDEX IX_OffloadingPalletReservation_SessionKey ON dbo.OffloadingPalletReservation (SessionKey);
+END
+GO
+IF OBJECT_ID('dbo.OffloadingBoxReservation', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OffloadingBoxReservation (
+        BoxNo         VARCHAR(35)  NOT NULL CONSTRAINT PK_OffloadingBoxReservation PRIMARY KEY,  -- = KNBBoxes.Boxno
+        PalletNo      VARCHAR(30)  NOT NULL
+            CONSTRAINT FK_OffloadingBoxReservation_Pallet REFERENCES dbo.OffloadingPalletReservation (PalletNo),
+        ContNo        VARCHAR(50)  NOT NULL,
+        Seq           INT          NOT NULL,
+        BatchKey      VARCHAR(36)  NOT NULL,               -- PDA request id: a retried Generate returns the same boxes
+        Status        VARCHAR(10)  NOT NULL CONSTRAINT DF_OffloadingBoxReservation_Status DEFAULT ('OPEN'),
+        UserId        INT          NOT NULL,
+        UserName      VARCHAR(50)  NOT NULL,
+        DeviceId      VARCHAR(64)  NOT NULL,
+        ReservedOn    DATETIME     NOT NULL CONSTRAINT DF_OffloadingBoxReservation_ReservedOn DEFAULT (GETDATE()),
+        PrintCount    INT          NOT NULL CONSTRAINT DF_OffloadingBoxReservation_PrintCount DEFAULT (0),
+        LastPrintedOn DATETIME     NULL,
+        ClosedOn      DATETIME     NULL
+    );
+    CREATE INDEX IX_OffloadingBoxReservation_PalletNo ON dbo.OffloadingBoxReservation (PalletNo);
+    CREATE INDEX IX_OffloadingBoxReservation_ContNo ON dbo.OffloadingBoxReservation (ContNo);
+    CREATE INDEX IX_OffloadingBoxReservation_BatchKey ON dbo.OffloadingBoxReservation (BatchKey);
+END
+GO
+-- Prints before Save (no OffloadId yet): pallet stickers and generated box labels, one row per attempt.
+-- Prints of saved pallets keep going to OffloadingPalletPrintLog.
+IF OBJECT_ID('dbo.OffloadingLabelPrintLog', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OffloadingLabelPrintLog (
+        LogId      INT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_OffloadingLabelPrintLog PRIMARY KEY,
+        LabelType  VARCHAR(10)  NOT NULL,                  -- PALLET / BOX
+        PalletNo   VARCHAR(30)  NOT NULL,
+        BoxNo      VARCHAR(35)  NULL,
+        PrintedOn  DATETIME     NOT NULL CONSTRAINT DF_OffloadingLabelPrintLog_PrintedOn DEFAULT (GETDATE()),
+        UserId     INT          NOT NULL,
+        UserName   VARCHAR(50)  NOT NULL,
+        Printer    VARCHAR(100) NOT NULL,
+        IsReprint  BIT          NOT NULL,
+        Status     VARCHAR(10)  NOT NULL,                  -- SENT = label data sent to the printer, FAILED = not sent
+        Error      VARCHAR(500) NULL,
+        DeviceId   VARCHAR(64)  NOT NULL
+    );
+    CREATE INDEX IX_OffloadingLabelPrintLog_PalletNo ON dbo.OffloadingLabelPrintLog (PalletNo);
+END
+GO
+-- Box source in the scan record: EXISTING = supplier sticker, GENERATED = sticker generated on the PDA. NULL = before 1.11.
+IF COL_LENGTH('dbo.OffloadingBoxDetail', 'BoxSource') IS NULL
+    ALTER TABLE dbo.OffloadingBoxDetail ADD BoxSource VARCHAR(10) NULL;
+GO
+GRANT SELECT, INSERT, UPDATE ON dbo.OffloadingPalletReservation TO BFLPDA;
+GRANT SELECT, INSERT, UPDATE ON dbo.OffloadingBoxReservation TO BFLPDA;
+GRANT SELECT, INSERT ON dbo.OffloadingLabelPrintLog TO BFLPDA;
+GO
+-- Abandoned reservations (OPEN for more than 2 days: PDA reset, user left). Their numbers stay used; to close them:
+--   UPDATE dbo.OffloadingBoxReservation SET Status = 'EXPIRED', ClosedOn = GETDATE()
+--   WHERE Status = 'OPEN' AND PalletNo IN (SELECT PalletNo FROM dbo.OffloadingPalletReservation
+--                                          WHERE Status = 'OPEN' AND ReservedOn < DATEADD(DAY, -2, GETDATE()));
+--   UPDATE dbo.OffloadingPalletReservation SET Status = 'EXPIRED', ClosedOn = GETDATE(), ClosedBy = 'IT'
+--   WHERE Status = 'OPEN' AND ReservedOn < DATEADD(DAY, -2, GETDATE());
+-- Rollback of step 7 (app back to 1.10; pallets saved meanwhile stay normal pallets):
+--   DROP TABLE dbo.OffloadingBoxReservation; DROP TABLE dbo.OffloadingPalletReservation; DROP TABLE dbo.OffloadingLabelPrintLog;
+--   ALTER TABLE dbo.OffloadingBoxDetail DROP COLUMN BoxSource;
+
 -- Rollback of step 5 (only if the app is rolled back to 1.08 or older; pallets already written to
 -- USA.dbo.UsaPallets / KNBBoxes stay, they are normal pallets):
 --   DROP TABLE dbo.OffloadingPalletPrintLog;

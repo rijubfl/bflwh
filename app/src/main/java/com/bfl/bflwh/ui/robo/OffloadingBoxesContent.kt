@@ -93,12 +93,15 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bfl.bflwh.data.BluetoothPrinters
+import com.bfl.bflwh.data.OffloadingRepository.BoxSource
 import com.bfl.bflwh.data.OffloadingRepository.BoxType
+import com.bfl.bflwh.data.OffloadingRepository.GeneratedBox
 import com.bfl.bflwh.data.OffloadingRepository.ScannedBox
 import com.bfl.bflwh.data.PairedPrinter
 import com.bfl.bflwh.data.PrinterListResult
@@ -125,8 +128,9 @@ private val NormalGreen = Color(0xFF2E7D32)
 private val ExcessOrange = Color(0xFFEF6C00)
 private fun BoxType.color() = if (this == BoxType.EXCESS) ExcessOrange else NormalGreen
 
-/** Pallet state colours: provisional = amber, saved = green. */
+/** Pallet state colours: reserved = amber, verified = blue, saved = green. */
 private val ProvisionalAmber = Color(0xFF8D6E00)
+private val GeneratedBlue = Color(0xFF1565C0)
 
 /** Width from which Container No, PO No and Entry Date share one row (tablets, desktop windows). */
 private val WideLayout = 600.dp
@@ -143,15 +147,21 @@ private val FocusBorder = Color(0xFFF9A825)
 private val MinFixedLayoutHeight = 430.dp
 private val ScrollPageGridHeight = 260.dp
 
-/** Scanned box row height (also the Delete tap target). */
+/** Delete / print tap target of a scanned box row. */
 private val RowHeight = 34.dp
+
+/** Scanned box row height: Box No and the source / time / user / status line. */
+private val GridRowHeight = 42.dp
+
+private val TimeFormat = DateTimeFormatter.ofPattern("dd/MM HH:mm:ss")
 
 /**
  * Robo > Supplier Boxes: boxes unloaded from an inbound container, put on a pallet.
  * Container No (scan or type) loads its POs and boxes from USA..USAOrgFile; with several POs one must be picked.
- * Remarks, then Generate Pallet shows the next Pallet No; each box scan is checked against the selected PO
- * (Matched, or Excess after the user confirms). Save writes the pallet and its boxes as one transaction
- * (UsaPallets, KNBBoxes and the scan record); then the pallet sticker can be printed.
+ * Remarks, then Generate Pallet reserves the next Pallet No; its sticker is printed and scanned back (Scan Pallet No)
+ * before boxes can be scanned. Boxes without a sticker get generated Box Nos (Box Stickers), printed and scanned.
+ * Each box scan is checked against the selected PO (Matched, or Excess after the user confirms). Save writes the
+ * pallet and its scanned boxes as one transaction (UsaPallets, KNBBoxes and the scan record).
  */
 @Composable
 fun OffloadingBoxesContent(
@@ -164,7 +174,13 @@ fun OffloadingBoxesContent(
     val poFocus = remember { FocusRequester() }
     val remarksFocus = remember { FocusRequester() }
     val boxFocus = remember { FocusRequester() }
+    val palletScanFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
+
+    /** Print Pallet Sticker of the reserved (unsaved) pallet. */
+    var stickerPrint by remember { mutableStateOf(false) }
+    /** Generate Box Stickers panel. */
+    var boxStickers by remember { mutableStateOf(false) }
 
     var confirmSave by rememberSaveable { mutableStateOf(false) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
@@ -177,6 +193,7 @@ fun OffloadingBoxesContent(
     var printMenu by remember { mutableStateOf(false) }
 
     fun focusBox() = runCatching { boxFocus.requestFocus() }
+    fun focusPalletScan() = runCatching { palletScanFocus.requestFocus() }
     fun focusContainer() = runCatching { containerFocus.requestFocus() }
 
     fun focusNext() {
@@ -186,7 +203,8 @@ fun OffloadingBoxesContent(
                 vm.poSelectionNeeded -> Unit // waiting for the PO pick
                 vm.poEditable && vm.poNo.isBlank() && !vm.containerLocked -> poFocus.requestFocus()
                 vm.palletState == PalletState.NONE && vm.remarks.isBlank() -> remarksFocus.requestFocus()
-                vm.palletState == PalletState.PROVISIONAL -> boxFocus.requestFocus()
+                vm.palletState == PalletState.RESERVED -> palletScanFocus.requestFocus()
+                vm.palletState == PalletState.VERIFIED -> boxFocus.requestFocus()
                 else -> Unit
             }
         }
@@ -311,12 +329,37 @@ fun OffloadingBoxesContent(
             canGenerate = vm.canGenerate,
             generating = vm.generating,
             canReprint = vm.canReprint,
+            printCount = vm.palletPrintCount,
+            printing = vm.printing,
             onGenerate = {
                 val problem = vm.generateProblem()
-                if (problem != null) vm.error = problem else vm.generatePallet(onGenerated = { focusBox() })
+                if (problem != null) vm.error = problem else vm.generatePallet(onGenerated = { focusNext() })
             },
+            onPrintSticker = { stickerPrint = true },
+            onBoxStickers = { boxStickers = true },
             onReprint = { printDialog = true }
         )
+
+        // Scan Pallet No: the printed sticker, scanned back from the pallet. Box scanning starts once it matches.
+        if (vm.palletState == PalletState.RESERVED) {
+            SoftKeyboardGate(keyboardEnabled = keyboardEnabled) {
+                ScanField(
+                    label = "Scan Pallet No *",
+                    value = vm.palletScan,
+                    onValueChange = vm::onPalletScanChange,
+                    onScan = {
+                        vm.verifyPallet(onVerified = { focusBox() })
+                        focusPalletScan()
+                    },
+                    icon = Icons.Filled.Layers,
+                    loading = vm.verifying,
+                    hint = if (vm.palletPrintCount == 0) "Print the sticker first" else "Scan the sticker on the pallet",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(palletScanFocus)
+                )
+            }
+        }
 
         // Box No: scanner / PDA scanner / typing. Enter (sent by scanners) adds it to the grid.
         // Kept enabled while waiting for the pallet, so a scan then shows why it is refused instead of being lost.
@@ -330,11 +373,12 @@ fun OffloadingBoxesContent(
                     if (vm.pendingExcess == null) focusBox()
                 },
                 icon = Icons.Filled.Inventory2,
-                enabled = vm.containerReady && vm.palletState != PalletState.SAVED,
+                enabled = vm.canScanBoxes,
                 hint = when {
                     !vm.containerReady -> "Scan Container first"
                     vm.poSelectionNeeded -> "Select a PO first"
                     vm.palletState == PalletState.NONE -> "Generate Pallet first"
+                    vm.palletState == PalletState.RESERVED -> "Scan the pallet sticker first"
                     vm.palletState == PalletState.SAVED -> "Saved: New Pallet next"
                     else -> null
                 },
@@ -350,10 +394,25 @@ fun OffloadingBoxesContent(
             StatTile("Matched", vm.normalCount, NormalGreen, NormalGreen.copy(alpha = 0.10f), Modifier.weight(1f))
             StatTile("Excess", vm.excessCount, ExcessOrange, ExcessOrange.copy(alpha = 0.12f), Modifier.weight(1f))
         }
+        // Generated stickers: generated, scanned (counted in Total above) and pending (not scanned, not counted).
+        if (vm.generatedCount > 0) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                StatTile("Generated", vm.generatedCount, GeneratedBlue, GeneratedBlue.copy(alpha = 0.10f), Modifier.weight(1f))
+                StatTile("Gen. Scanned", vm.generatedScannedCount, NormalGreen, NormalGreen.copy(alpha = 0.10f), Modifier.weight(1f))
+                val pending = vm.pendingGenerated.size
+                StatTile(
+                    "Pending", pending,
+                    if (pending > 0) DangerRed else SubText,
+                    (if (pending > 0) DangerRed else SubText).copy(alpha = 0.10f),
+                    Modifier.weight(1f)
+                )
+            }
+        }
 
         // The grid takes all the height left; only its rows scroll.
         BoxGrid(
             boxes = vm.boxes,
+            palletNo = vm.palletNo,
             saved = vm.palletState == PalletState.SAVED,
             onRemove = { boxToRemove = it },
             canPrint = vm.canPrintBox,
@@ -412,7 +471,7 @@ fun OffloadingBoxesContent(
                     val problem = vm.saveProblem()
                     if (problem != null) vm.error = problem else confirmSave = true
                 },
-                enabled = vm.palletState == PalletState.PROVISIONAL,
+                enabled = vm.palletState == PalletState.VERIFIED && !vm.printing,
                 loading = vm.saving,
                 height = ButtonHeight,
                 modifier = Modifier.weight(1f)
@@ -437,6 +496,8 @@ fun OffloadingBoxesContent(
     }
 
     if (confirmSave) {
+        // Generated labels not scanned: shown with their count; Save cancels them only after this explicit OK.
+        val pending = vm.pendingGenerated
         BflDialog(
             title = "Save Pallet",
             message = buildString {
@@ -444,15 +505,22 @@ fun OffloadingBoxesContent(
                 append("Container: ${vm.containerNo}\n")
                 if (vm.poNo.isNotBlank()) append("PO: ${vm.poNo}\n")
                 append("Total Boxes: ${vm.boxes.size}\n")
-                append("Matched: ${vm.normalCount}   Excess: ${vm.excessCount}\n\nAre you sure to save?")
+                append("Matched: ${vm.normalCount}   Excess: ${vm.excessCount}\n")
+                if (vm.generatedCount > 0) append("Generated labels scanned: ${vm.generatedScannedCount} of ${vm.generatedCount}\n")
+                if (pending.isNotEmpty()) {
+                    append("\n${pending.size} generated label(s) NOT scanned:\n")
+                    append(pending.take(5).joinToString("\n"))
+                    if (pending.size > 5) append("\n... and ${pending.size - 5} more")
+                    append("\nThey will be cancelled and not saved; remove those stickers. Their numbers are never reused.\n")
+                }
+                append("\nAre you sure to save?")
             },
-            kind = if (vm.excessCount > 0) DialogKind.Warning else DialogKind.Question,
-            confirmText = "Save",
-            dismissText = "Cancel",
+            kind = if (vm.excessCount > 0 || pending.isNotEmpty()) DialogKind.Warning else DialogKind.Question,
+            confirmText = if (pending.isNotEmpty()) "Cancel ${pending.size} & Save" else "Save",
+            dismissText = "Back",
             onConfirm = {
                 confirmSave = false
-                // Saved: straight on to printing the sticker.
-                vm.save(onSaved = { printDialog = false })
+                vm.save(cancelPendingLabels = pending.isNotEmpty(), onSaved = {})
             },
             onDismiss = { confirmSave = false }
         )
@@ -461,8 +529,15 @@ fun OffloadingBoxesContent(
     if (confirmClear) {
         BflDialog(
             title = "Clear",
-            message = if (!vm.hasUnsavedBoxes) "Clear the entered data?"
-            else "${vm.boxes.size} scanned boxes are not saved and will be removed.\nClear anyway?",
+            message = if (!vm.hasUnsavedPallet) "Clear the entered data?"
+            else buildString {
+                append("You have an unsaved pallet transaction. Do you want to discard it?\n")
+                if (vm.palletNo.isNotBlank()) append("\nPallet ${vm.palletNo} will be cancelled")
+                if (vm.palletPrintCount > 0) append(" (remove its printed sticker)")
+                if (vm.boxes.isNotEmpty()) append("\n${vm.boxes.size} scanned boxes will be removed")
+                if (vm.generatedCount > 0) append("\n${vm.generatedCount} generated box label(s) will be cancelled")
+                append("\nNothing saved is deleted.")
+            },
             kind = DialogKind.Danger,
             confirmText = "Clear",
             dismissText = "Cancel",
@@ -507,6 +582,41 @@ fun OffloadingBoxesContent(
         )
     }
 
+    // Pallet sticker of the reserved pallet (before Save): printed, stuck on the pallet, then scanned back.
+    if (stickerPrint) {
+        PrintDialog(
+            reprint = false,
+            palletNo = vm.palletNo,
+            title = if (vm.palletPrintCount > 0) "Reprint Pallet Sticker" else "Print Pallet Sticker",
+            onPrint = { printer, _ ->
+                stickerPrint = false
+                vm.printPalletSticker(context, printer, onDone = { focusNext() })
+            },
+            onDismiss = { stickerPrint = false }
+        )
+    }
+
+    // Generate Box Stickers: new Box Nos for boxes without a sticker; printed here, scanned on the Box No field.
+    if (boxStickers) {
+        BoxStickersDialog(
+            palletNo = vm.palletNo,
+            labels = vm.generatedBoxes.filter { it.status == "OPEN" },
+            scanned = vm.boxes.filter { it.source == BoxSource.GENERATED }.map { it.boxNo }.toSet(),
+            generating = vm.generatingBoxes,
+            problemOf = vm::boxStickerProblem,
+            onGenerate = { count -> vm.generateBoxStickers(count) },
+            onPrint = { printer, labels ->
+                boxStickers = false
+                vm.printGeneratedLabels(context, printer, labels)
+                focusBox()
+            },
+            onDismiss = {
+                boxStickers = false
+                focusBox()
+            }
+        )
+    }
+
     // Box labels (one, all or selected saved boxes): their saved Box No, nothing new is generated or saved.
     boxPrint?.let { request ->
         PrintDialog(
@@ -528,8 +638,9 @@ fun OffloadingBoxesContent(
 }
 
 /**
- * Pallet No: the Generate Pallet button until a pallet is generated, then the number (large) with its state:
- * Provisional (allocated for good at Save) or Saved, and the pallet group.
+ * Pallet No: the Generate Pallet button until a pallet is generated, then the number (large) with its state
+ * (Reserved, Verified, Saved) and the pallet group; while the pallet is not saved, Print Pallet Sticker and
+ * Generate Box Stickers (after the sticker is verified).
  */
 @Composable
 private fun PalletCard(
@@ -539,10 +650,15 @@ private fun PalletCard(
     canGenerate: Boolean,
     generating: Boolean,
     canReprint: Boolean,
+    printCount: Int,
+    printing: Boolean,
     onGenerate: () -> Unit,
+    onPrintSticker: () -> Unit,
+    onBoxStickers: () -> Unit,
     onReprint: () -> Unit
 ) {
     Surface(shape = FieldShape, color = Color.White, modifier = Modifier.fillMaxWidth()) {
+      Column {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -606,6 +722,30 @@ private fun PalletCard(
                 }
             }
         }
+        if (state == PalletState.RESERVED || state == PalletState.VERIFIED) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp)
+            ) {
+                SecondaryActionButton(
+                    text = if (printCount > 0) "Reprint Sticker" else "Print Pallet Sticker",
+                    icon = Icons.Filled.Print,
+                    onClick = onPrintSticker,
+                    enabled = !printing,
+                    height = 40.dp,
+                    modifier = Modifier.weight(1f)
+                )
+                SecondaryActionButton(
+                    text = "Box Stickers",
+                    icon = Icons.Filled.AddBox,
+                    onClick = onBoxStickers,
+                    enabled = state == PalletState.VERIFIED && !printing,
+                    height = 40.dp,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+      }
     }
 }
 
@@ -613,12 +753,13 @@ private fun PalletCard(
 private fun StateChip(state: PalletState) {
     val (text, color) = when (state) {
         PalletState.SAVED -> "Saved" to NormalGreen
-        else -> "Provisional" to ProvisionalAmber
+        PalletState.VERIFIED -> "Verified" to GeneratedBlue
+        else -> "Reserved" to ProvisionalAmber
     }
     Surface(shape = RoundedCornerShape(50), color = color.copy(alpha = 0.12f)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp, vertical = 0.dp)) {
-            if (state == PalletState.SAVED) {
-                Icon(Icons.Filled.Lock, contentDescription = null, tint = color, modifier = Modifier.size(12.dp))
+            if (state == PalletState.SAVED || state == PalletState.VERIFIED) {
+                Icon(if (state == PalletState.SAVED) Icons.Filled.Lock else Icons.Filled.Check, contentDescription = null, tint = color, modifier = Modifier.size(12.dp))
                 Spacer(Modifier.width(3.dp))
             }
             Text(text, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = color, maxLines = 1)
@@ -635,6 +776,7 @@ private fun StateChip(state: PalletState) {
 private fun PrintDialog(
     reprint: Boolean,
     palletNo: String,
+    title: String? = null,
     boxRequest: BoxPrintRequest? = null,
     onPrint: (PairedPrinter, String) -> Unit,
     onPrintBoxes: (PairedPrinter, List<ScannedBox>) -> Unit = { _, _ -> },
@@ -664,6 +806,7 @@ private fun PrintDialog(
 
     BflDialog(
         title = when {
+            title != null -> title
             boxRequest != null -> boxRequest.mode.title
             reprint -> "Reprint Pallet Sticker"
             else -> "Print Pallet Sticker"
@@ -797,6 +940,167 @@ private fun BoxChecklist(boxes: List<ScannedBox>, ticked: Set<String>, onTicked:
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Generate Box Stickers: active Pallet No, Number of Boxes Required + Generate, then every generated label of the
+ * pallet with its status (Not printed / Printed / Scanned); the ticked ones are printed (a printed one again =
+ * reprint of the same Box No). Labels are added to the grid only when scanned on the Box No field.
+ */
+@Composable
+private fun BoxStickersDialog(
+    palletNo: String,
+    labels: List<GeneratedBox>,
+    scanned: Set<String>,
+    generating: Boolean,
+    problemOf: (Int?) -> String?,
+    onGenerate: (Int) -> Unit,
+    onPrint: (PairedPrinter, List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val settings = remember { SettingsStore(context) }
+    var printers by remember { mutableStateOf(BluetoothPrinters.paired(context)) }
+    var selected by remember {
+        mutableStateOf((printers as? PrinterListResult.Devices)?.printers?.firstOrNull { it.address == settings.printerAddress })
+    }
+    var quantity by remember { mutableStateOf("") }
+    var problem by remember { mutableStateOf<String?>(null) }
+    /** Ticked to print: labels not printed yet are ticked when they appear. */
+    var ticked by remember { mutableStateOf(labels.filter { it.printCount == 0 && it.boxNo !in scanned }.map { it.boxNo }.toSet()) }
+    var known by remember { mutableStateOf(labels.map { it.boxNo }.toSet()) }
+    LaunchedEffect(labels) {
+        val fresh = labels.filter { it.boxNo !in known }
+        if (fresh.isNotEmpty()) ticked = ticked + fresh.filter { it.printCount == 0 }.map { it.boxNo }
+        known = labels.map { it.boxNo }.toSet()
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        printers = BluetoothPrinters.paired(context)
+    }
+    LaunchedEffect(Unit) {
+        if (printers == PrinterListResult.NoPermission) BluetoothPrinters.requiredPermission?.let(permission::launch)
+    }
+    val fieldColors = TextFieldDefaults.colors(
+        focusedContainerColor = Color(0xFFF5F5F5),
+        unfocusedContainerColor = Color(0xFFF5F5F5),
+        focusedIndicatorColor = Color.Transparent,
+        unfocusedIndicatorColor = Color.Transparent
+    )
+
+    BflDialog(
+        title = "Generate Box Stickers",
+        message = "Pallet $palletNo\nFor boxes without a sticker. Print, stick on, then scan each box.",
+        kind = DialogKind.Question,
+        icon = Icons.Filled.AddBox,
+        confirmText = if (ticked.size > 1) "Print ${ticked.size}" else "Print",
+        dismissText = "Close",
+        onConfirm = {
+            val printer = selected
+            problem = when {
+                ticked.isEmpty() -> "Please tick the labels to print"
+                printer == null -> "Please select a printer"
+                else -> null
+            }
+            if (printer != null && problem == null) {
+                settings.printerAddress = printer.address
+                onPrint(printer, labels.map { it.boxNo }.filter { it in ticked })
+            }
+        },
+        onDismiss = onDismiss
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextField(
+                value = quantity,
+                onValueChange = { v -> if (v.length <= 3 && v.all { it in '0'..'9' }) { quantity = v; problem = null } },
+                label = { Text("Number of Boxes *") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, keyboardType = KeyboardType.Number),
+                shape = FieldShape,
+                colors = fieldColors,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    val count = quantity.toIntOrNull()
+                    problem = problemOf(count)
+                    if (problem == null && count != null) {
+                        onGenerate(count)
+                        quantity = ""
+                    }
+                },
+                enabled = !generating,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BflYellow, contentColor = Color.Black),
+                modifier = Modifier.height(48.dp)
+            ) {
+                if (generating) CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                else Text("Generate", fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (labels.isEmpty()) {
+            Text("No box stickers generated yet.", style = MaterialTheme.typography.bodySmall, color = SubText)
+        } else {
+            Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFFF5F5F5), modifier = Modifier.fillMaxWidth()) {
+                LazyColumn(Modifier.heightIn(max = 200.dp)) {
+                    items(labels, key = { it.boxNo }) { label ->
+                        val checked = label.boxNo in ticked
+                        val isScanned = label.boxNo in scanned
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .toggleable(
+                                    value = checked,
+                                    onValueChange = { ticked = if (it) ticked + label.boxNo else ticked - label.boxNo; problem = null }
+                                )
+                                .padding(end = 10.dp)
+                        ) {
+                            Checkbox(checked = checked, onCheckedChange = null, modifier = Modifier.size(40.dp))
+                            Text(
+                                label.boxNo,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            val (status, color) = when {
+                                isScanned -> "Scanned" to NormalGreen
+                                label.printCount > 1 -> "Printed ×${label.printCount}" to GeneratedBlue
+                                label.printCount == 1 -> "Printed" to GeneratedBlue
+                                else -> "Not printed" to DangerRed
+                            }
+                            Text(status, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = color)
+                        }
+                    }
+                }
+            }
+            Text(
+                "${labels.size} generated · ${labels.count { it.boxNo in scanned }} scanned · " +
+                    "${labels.count { it.boxNo !in scanned }} pending",
+                style = MaterialTheme.typography.labelSmall,
+                color = SubText,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        PrinterDropdown(
+            label = "Printer",
+            result = printers,
+            selected = selected,
+            onOpen = {
+                printers = BluetoothPrinters.paired(context)
+                if (printers == PrinterListResult.NoPermission) BluetoothPrinters.requiredPermission?.let(permission::launch)
+            },
+            onSelect = { selected = it; problem = null },
+            containerColor = Color(0xFFF5F5F5),
+            modifier = Modifier.fillMaxWidth()
+        )
+        problem?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, color = DangerRed, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -1089,6 +1393,7 @@ private fun StatTile(label: String, value: Int, color: Color, background: Color,
 @Composable
 private fun BoxGrid(
     boxes: List<ScannedBox>,
+    palletNo: String,
     saved: Boolean,
     onRemove: (ScannedBox) -> Unit,
     canPrint: Boolean,
@@ -1106,16 +1411,30 @@ private fun BoxGrid(
         modifier = modifier.fillMaxWidth()
     ) {
         Column {
-            Text(
-                if (saved) "Saved Boxes" else "Scanned Boxes",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = Color.Black,
+            // Every box of the grid is on the same pallet: its Pallet No is shown once, in the header.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(GridHeaderBg)
                     .padding(horizontal = 10.dp, vertical = 4.dp)
-            )
+            ) {
+                Text(
+                    if (saved) "Saved Boxes" else "Scanned Boxes",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black
+                )
+                if (palletNo.isNotBlank()) {
+                    Text(
+                        "  Pallet $palletNo",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SubText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
             if (boxes.isEmpty()) {
                 Column(
@@ -1150,8 +1469,8 @@ private fun BoxGrid(
 }
 
 /**
- * One box: Sr, Box No (rest of the width), Box Type chip, Delete (34 dp tap target); when saved, Print box label
- * (34 dp tap target) and the lock.
+ * One box, two lines: Sr, Box No (rest of the width), Box Type chip, Delete (tap target); when saved, Print box
+ * label and the lock. Second line: Source (Existing / Generated), scan time, user and status.
  */
 @Composable
 private fun BoxRow(
@@ -1168,7 +1487,7 @@ private fun BoxRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .height(RowHeight)
+            .height(GridRowHeight)
             .background(
                 when {
                     latest -> BflYellow.copy(alpha = 0.22f)
@@ -1179,15 +1498,28 @@ private fun BoxRow(
             .padding(start = 10.dp, end = 2.dp)
     ) {
         Text("$seq", style = MaterialTheme.typography.bodySmall, color = SubText, maxLines = 1, modifier = Modifier.width(34.dp))
-        Text(
-            box.boxNo,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
-            color = Color.Black,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                box.boxNo,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (latest) FontWeight.Bold else FontWeight.Medium,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                listOf(
+                    box.source.label,
+                    box.scannedAt.format(TimeFormat),
+                    box.scannedBy,
+                    if (saved) "Saved" else "Scanned"
+                ).filter { it.isNotBlank() }.joinToString("  ·  "),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (box.source == BoxSource.GENERATED) GeneratedBlue else SubText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         TypeChip(box.type)
         if (saved) {
             IconButton(onClick = onPrint, enabled = canPrint, modifier = Modifier.size(RowHeight)) {

@@ -38,6 +38,14 @@ class BoxLabelTest {
     }
 
     @Test
+    fun `longest generated box number prints whole in the barcode`() {
+        // 20-character pallet (KNBBoxes.palletno limit) + "/1000".
+        val box = PalletNumbers.formatBox("AEINT9140-488040/999", 1000)
+        assertNull(BoxLabel.boxProblem(box))
+        assertEquals("AEINT9140-488040/999/1000", barcodeData(BoxLabel.zpl(data(box = box))))
+    }
+
+    @Test
     fun `label fields follow the reference layout`() {
         val zpl = BoxLabel.zpl(data())
         listOf(
