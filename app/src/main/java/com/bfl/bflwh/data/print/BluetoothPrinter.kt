@@ -139,6 +139,88 @@ object BluetoothPrinter {
         sockets.remove(address)?.let { runCatching { it.close() } }
     }
 
+    private const val STATUS_TIMEOUT_MS = 2_500L
+
+    /**
+     * Asks a classic Bluetooth (SPP) printer for its state with the ZPL `~HS` query. Used before printing a pallet
+     * sticker, so a printer that is out of labels, paused or open is reported instead of silently taking the job.
+     *
+     * - Throws [PrinterException] when the printer cannot be reached (off, out of range, Bluetooth off).
+     * - Returns null when the state is unknown: the printer did not answer in time, or it is paired over Bluetooth LE
+     *   (the app only writes to LE printers). Unknown is never reported as ready.
+     *
+     * Uses the same kept SPP link as [print]; it does not print anything.
+     */
+    @SuppressLint("MissingPermission") // checked via BluetoothPrinters.hasPermission
+    suspend fun queryStatus(context: Context, address: String): PrinterHostStatus? {
+        if (!BluetoothPrinters.hasPermission(context)) throw PrinterException("Bluetooth permission not granted")
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: throw PrinterException("Bluetooth not supported")
+        if (!adapter.isEnabled) throw PrinterException("Bluetooth is off")
+        val device = adapter.getRemoteDevice(address)
+        if (device.type == BluetoothDevice.DEVICE_TYPE_LE) return null
+        return withTimeout(TIMEOUT_MS) { querySpp(adapter, device) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun querySpp(adapter: android.bluetooth.BluetoothAdapter, device: BluetoothDevice): PrinterHostStatus? =
+        sppLock.withLock {
+            withContext(Dispatchers.IO) {
+                val address = device.address
+                idleClose.remove(address)?.cancel()
+                fun open(): BluetoothSocket {
+                    runCatching { adapter.cancelDiscovery() }
+                    return device.createRfcommSocketToServiceRecord(SPP_UUID).also {
+                        it.connect()
+                        sockets[address] = it
+                    }
+                }
+                fun ask(socket: BluetoothSocket): PrinterHostStatus? {
+                    val input = socket.inputStream
+                    val buffer = ByteArray(256)
+                    while (input.available() > 0) input.read(buffer) // drop anything left from an earlier answer
+                    socket.outputStream.apply {
+                        write(PrinterHostStatus.QUERY.toByteArray(Charsets.US_ASCII))
+                        flush()
+                    }
+                    val answer = StringBuilder()
+                    val deadline = System.currentTimeMillis() + STATUS_TIMEOUT_MS
+                    while (System.currentTimeMillis() < deadline && !PrinterHostStatus.isComplete(answer.toString())) {
+                        if (input.available() > 0) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            answer.append(String(buffer, 0, n, Charsets.US_ASCII))
+                        } else {
+                            Thread.sleep(50)
+                        }
+                    }
+                    return PrinterHostStatus.parse(answer.toString())
+                }
+                val status = try {
+                    val kept = sockets[address]?.takeIf { it.isConnected }
+                    if (kept != null) {
+                        try {
+                            ask(kept)
+                        } catch (e: IOException) {
+                            closeSpp(address)
+                            ask(open())
+                        }
+                    } else {
+                        closeSpp(address)
+                        ask(open())
+                    }
+                } catch (e: IOException) {
+                    closeSpp(address)
+                    throw PrinterException("Printer ${device.name ?: device.address} is offline or out of range: ${e.message}")
+                }
+                idleClose[address] = idleScope.launch {
+                    delay(IDLE_CLOSE_MS)
+                    sppLock.withLock { closeSpp(address) }
+                }
+                status
+            }
+        }
+
     /** GATT events forwarded from the callback to the coroutine. */
     private sealed interface GattEvent {
         data class Connected(val ok: Boolean, val status: Int = 0) : GattEvent

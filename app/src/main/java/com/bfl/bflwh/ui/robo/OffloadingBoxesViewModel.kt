@@ -19,6 +19,8 @@ import com.bfl.bflwh.data.pallet.BoxLabel
 import com.bfl.bflwh.data.pallet.PalletLabel
 import com.bfl.bflwh.data.pallet.PalletNumbers
 import com.bfl.bflwh.data.print.BluetoothPrinter
+import com.bfl.bflwh.data.print.PrinterHostStatus
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -293,6 +295,7 @@ class OffloadingBoxesViewModel : ViewModel() {
                 if (r.groupName.isNotBlank()) groupName = r.groupName
                 palletNo = r.palletNo
                 palletPrintCount = r.printCount
+                palletMaxReprints = r.maxReprints
                 generatedBoxes = r.boxes
                 palletScan = ""
                 palletState = if (r.verified) PalletState.VERIFIED else PalletState.RESERVED
@@ -310,7 +313,48 @@ class OffloadingBoxesViewModel : ViewModel() {
         }
     }
 
-    /** Print Pallet Sticker (before Save): label data from the reservation; a second print needs the reprint permission. */
+    /** Reprints allowed after the first pallet sticker (server setting, sent with the reservation). */
+    var palletMaxReprints by mutableStateOf(OffloadingRepository.DEFAULT_MAX_REPRINTS)
+
+    /** Reprints of the reserved pallet's sticker used so far (prints sent after the first one). */
+    val palletReprintsUsed: Int get() = (palletPrintCount - 1).coerceAtLeast(0)
+
+    /** The first print and every allowed reprint are used: Reprint Sticker is off. */
+    val reprintLimitReached: Boolean get() = palletPrintCount > palletMaxReprints
+
+    /** A pallet sticker print whose audit row could not be written yet (sent again before the next print). */
+    private data class StickerLog(
+        val palletNo: String, val requestId: String, val attemptNo: Int, val reprint: Boolean, val sent: Boolean,
+        val printerStatus: String, val error: String?, val printer: String
+    )
+    private var pendingStickerLog: StickerLog? = null
+
+    /** Writes [log]; a few quick retries (the request id makes a repeat harmless). False when it is still not written. */
+    private suspend fun writeStickerLog(log: StickerLog): Boolean {
+        repeat(3) { attempt ->
+            try {
+                OffloadingRepository.logPalletStickerPrint(
+                    log.palletNo, log.requestId, log.attemptNo, log.reprint, log.sent, log.printerStatus, log.error, log.printer
+                )
+                return true
+            } catch (e: Exception) {
+                if (attempt < 2) delay(700L * (attempt + 1))
+            }
+        }
+        return false
+    }
+
+    /**
+     * Print / Reprint Pallet Sticker (before Save): the SAME reserved Pallet No, from the reservation's label data.
+     *
+     * 1. The server checks access, the open reservation, and the reprint limit (any user, [palletMaxReprints] reprints
+     *    after the first print).
+     * 2. The printer is asked for its state (ZPL `~HS`). Offline, out of labels, head open, paused: nothing is sent
+     *    and the attempt does not count. A printer that does not answer is "status unknown" and the job is sent.
+     * 3. The sticker is sent. Only a sent job counts (reservation PrintCount + 1); sent is not proof of a readable
+     *    sticker, so the user is asked to check it, and scanning it in Scan Pallet No is the real check.
+     * Every attempt is logged with a request id, so a retried log never counts twice. Nothing operational is written.
+     */
     fun printPalletSticker(context: Context, printer: PairedPrinter, onDone: () -> Unit = {}) {
         if (printing) return
         val key = saveKey
@@ -318,36 +362,94 @@ class OffloadingBoxesViewModel : ViewModel() {
             error = "Please Generate Pallet first"
             return
         }
+        if (reprintLimitReached) {
+            error = OffloadingRepository.REPRINT_LIMIT_MESSAGE
+            return
+        }
         printing = true
         val appContext = context.applicationContext
         val pallet = palletNo
+        val requestId = UUID.randomUUID().toString()
+        val printerName = printerLabel(printer)
         viewModelScope.launch {
-            var reprint = false
-            var checked = false
-            var sent = false
+            // A sent sticker whose log was lost must count before the limit is checked again.
+            pendingStickerLog?.let { if (writeStickerLog(it)) pendingStickerLog = null }
+            var log: StickerLog? = null
             try {
-                val r = OffloadingRepository.reservedPalletPrint(pallet, key)
-                checked = true
-                reprint = r.printCount > 0
-                BluetoothPrinter.print(appContext, printer.address, PalletLabel.zpl(r.labelData()))
-                sent = true
+                val r = try {
+                    OffloadingRepository.reservedPalletPrint(pallet, key)
+                } catch (e: OffloadingRepository.ReprintLimitException) {
+                    palletPrintCount = maxOf(palletPrintCount, palletMaxReprints + 1)
+                    throw e
+                }
+                palletMaxReprints = r.maxReprints
+                palletPrintCount = r.printCount
+                val reprint = r.printCount > 0
+                val attemptNo = r.printCount + 1
+                fun attempt(sent: Boolean, status: String, problem: String?) =
+                    StickerLog(pallet, requestId, attemptNo, reprint, sent, status, problem, printerName)
+
+                // Printer state first: a printer that reports a problem gets no job, and the attempt does not count.
+                val status = try {
+                    BluetoothPrinter.queryStatus(appContext, printer.address)
+                } catch (e: Exception) {
+                    log = attempt(false, "OFFLINE", e.message ?: "Printer unreachable")
+                    error = "Printer is offline. Check the connection.\n${e.message.orEmpty()}".trim()
+                    return@launch
+                }
+                status?.problem?.let { problem ->
+                    log = attempt(false, status.code, problem)
+                    error = problem
+                    return@launch
+                }
+
+                try {
+                    BluetoothPrinter.print(appContext, printer.address, PalletLabel.zpl(r.labelData()))
+                } catch (e: Exception) {
+                    log = attempt(false, "ERROR", e.message ?: "Error")
+                    error = "Sticker printing failed. Please retry.\n${e.message.orEmpty()}".trim()
+                    return@launch
+                }
                 palletPrintCount = r.printCount + 1
-                message = "Pallet $pallet sticker sent to ${printer.name}" + (if (reprint) " - reprint" else "") +
-                    (if (palletState == PalletState.RESERVED) ". Stick it on the pallet and scan it" else "")
+
+                // After the job: a printer that knew its state is asked again (e.g. ran out of labels on this one).
+                val after = if (status != null) {
+                    delay(1_500)
+                    runCatching { BluetoothPrinter.queryStatus(appContext, printer.address) }.getOrNull()
+                } else null
+                val counter = if (reprint) " Reprints: $palletReprintsUsed/$palletMaxReprints." else ""
+                val next = if (palletState == PalletState.RESERVED) " Stick it on the pallet and scan it." else ""
+                when {
+                    after?.problem != null -> {
+                        log = attempt(true, after.code, "After printing: ${after.problem}")
+                        error = "Printer reports a problem after printing: ${after.problem} " +
+                            "The sticker may not have printed; check it before reprinting.$counter"
+                    }
+                    status == null -> {
+                        log = attempt(true, "UNKNOWN", null)
+                        message = "Print job submitted. Please confirm the sticker was printed.$counter$next"
+                    }
+                    else -> {
+                        log = attempt(true, PrinterHostStatus.READY, null)
+                        message = "Print job sent to ${printer.name}. Please confirm the sticker was printed.$counter$next"
+                    }
+                }
                 onDone()
+            } catch (e: OffloadingRepository.ReprintLimitException) {
+                error = e.message
             } catch (e: Exception) {
                 error = "Cannot print: ${e.message}"
             } finally {
+                // Audit of every attempt that passed the server checks; a sent sticker counts toward the limit.
+                // The button stays off until this is written, so the next request sees the new count.
+                log?.let { entry ->
+                    if (!writeStickerLog(entry) && entry.sent) {
+                        pendingStickerLog = entry
+                        error = listOfNotNull(error, "Sticker sent, but the print could not be recorded yet. It is recorded with the next print.")
+                            .joinToString("\n")
+                    }
+                }
                 printing = false
-            }
-            // Audit (sent or failed after the checks passed); the sticker counts as printed only when sent.
-            if (!checked) return@launch
-            try {
-                OffloadingRepository.logReservedPrints(
-                    pallet, listOf(Triple(null, reprint, if (sent) null else (error ?: "Error"))), printerLabel(printer)
-                )
-            } catch (e: Exception) {
-                if (sent) error = "Sticker sent, but the print could not be recorded: ${e.message}"
             }
         }
     }
