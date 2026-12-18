@@ -99,6 +99,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bfl.bflwh.data.BluetoothPrinters
+import com.bfl.bflwh.data.OffloadingRepository
 import com.bfl.bflwh.data.OffloadingRepository.BoxSource
 import com.bfl.bflwh.data.OffloadingRepository.BoxType
 import com.bfl.bflwh.data.OffloadingRepository.GeneratedBox
@@ -330,6 +331,9 @@ fun OffloadingBoxesContent(
             generating = vm.generating,
             canReprint = vm.canReprint,
             printCount = vm.palletPrintCount,
+            reprintsUsed = vm.palletReprintsUsed,
+            maxReprints = vm.palletMaxReprints,
+            reprintLimitReached = vm.reprintLimitReached,
             printing = vm.printing,
             onGenerate = {
                 val problem = vm.generateProblem()
@@ -651,6 +655,9 @@ private fun PalletCard(
     generating: Boolean,
     canReprint: Boolean,
     printCount: Int,
+    reprintsUsed: Int,
+    maxReprints: Int,
+    reprintLimitReached: Boolean,
     printing: Boolean,
     onGenerate: () -> Unit,
     onPrintSticker: () -> Unit,
@@ -728,10 +735,14 @@ private fun PalletCard(
                 modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp)
             ) {
                 SecondaryActionButton(
-                    text = if (printCount > 0) "Reprint Sticker" else "Print Pallet Sticker",
+                    text = when {
+                        printing -> "Printing..."
+                        printCount > 0 -> "Reprint Sticker"
+                        else -> "Print Pallet Sticker"
+                    },
                     icon = Icons.Filled.Print,
                     onClick = onPrintSticker,
-                    enabled = !printing,
+                    enabled = !printing && !reprintLimitReached,
                     height = 40.dp,
                     modifier = Modifier.weight(1f)
                 )
@@ -742,6 +753,17 @@ private fun PalletCard(
                     enabled = state == PalletState.VERIFIED && !printing,
                     height = 40.dp,
                     modifier = Modifier.weight(1f)
+                )
+            }
+            // Reprint counter of the reserved pallet's sticker (the first print is not a reprint).
+            if (printCount > 0) {
+                Text(
+                    if (reprintLimitReached) OffloadingRepository.REPRINT_LIMIT_MESSAGE
+                    else "Reprints: $reprintsUsed/$maxReprints · ${maxReprints - reprintsUsed} left",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (reprintLimitReached) FontWeight.Bold else FontWeight.Normal,
+                    color = if (reprintLimitReached) DangerRed else SubText,
+                    modifier = Modifier.padding(start = 12.dp, end = 8.dp, bottom = 6.dp)
                 )
             }
         }

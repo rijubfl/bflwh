@@ -249,6 +249,49 @@ GO
 --                                          WHERE Status = 'OPEN' AND ReservedOn < DATEADD(DAY, -2, GETDATE()));
 --   UPDATE dbo.OffloadingPalletReservation SET Status = 'EXPIRED', ClosedOn = GETDATE(), ClosedBy = 'IT'
 --   WHERE Status = 'OPEN' AND ReservedOn < DATEADD(DAY, -2, GETDATE());
+
+-- 8. Reprint limit for the reserved pallet sticker, printer status in the print log (app 1.12+).
+--    Any Supplier Boxes user may reprint a reserved pallet's sticker (before Save) up to PalletStickerMaxReprints
+--    times after its first print (default 4, 0 to 20). Only prints sent to the printer count (reservation
+--    PrintCount); a print refused because the printer reported a problem does not. The limit is checked on the
+--    server. Saved pallets keep the old rule (reprint needs perm_supplier_boxes_reprint). Additive only.
+IF OBJECT_ID('dbo.OffloadingSetting', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OffloadingSetting (
+        SettingName  VARCHAR(50)  NOT NULL CONSTRAINT PK_OffloadingSetting PRIMARY KEY,
+        SettingValue VARCHAR(100) NOT NULL,
+        UpdatedOn    DATETIME     NOT NULL CONSTRAINT DF_OffloadingSetting_UpdatedOn DEFAULT (GETDATE()),
+        UpdatedBy    VARCHAR(50)  NULL
+    );
+END
+GO
+IF NOT EXISTS (SELECT 1 FROM dbo.OffloadingSetting WHERE SettingName = 'PalletStickerMaxReprints')
+    INSERT INTO dbo.OffloadingSetting (SettingName, SettingValue, UpdatedBy) VALUES ('PalletStickerMaxReprints', '4', 'SETUP');
+GO
+-- One row per Print / Reprint Pallet Sticker request: RequestId (a retried log is written once), AttemptNo (1 = first
+-- print), PrinterStatus (READY, UNKNOWN = printer did not report, OFFLINE, PAPER_OUT, HEAD_OPEN, PAUSED, RIBBON_OUT,
+-- ERROR = send failed). Box label rows leave them NULL.
+IF COL_LENGTH('dbo.OffloadingLabelPrintLog', 'RequestId') IS NULL
+    ALTER TABLE dbo.OffloadingLabelPrintLog ADD RequestId VARCHAR(36) NULL;
+IF COL_LENGTH('dbo.OffloadingLabelPrintLog', 'AttemptNo') IS NULL
+    ALTER TABLE dbo.OffloadingLabelPrintLog ADD AttemptNo INT NULL;
+IF COL_LENGTH('dbo.OffloadingLabelPrintLog', 'PrinterStatus') IS NULL
+    ALTER TABLE dbo.OffloadingLabelPrintLog ADD PrinterStatus VARCHAR(20) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_OffloadingLabelPrintLog_RequestId'
+                                          AND object_id = OBJECT_ID('dbo.OffloadingLabelPrintLog'))
+    CREATE INDEX IX_OffloadingLabelPrintLog_RequestId ON dbo.OffloadingLabelPrintLog (RequestId);
+GO
+GRANT SELECT ON dbo.OffloadingSetting TO BFLPDA;
+GO
+-- Change the limit for this warehouse (the PDA reads it at every print):
+--   UPDATE dbo.OffloadingSetting SET SettingValue = '4', UpdatedOn = GETDATE(), UpdatedBy = '<your name>'
+--   WHERE SettingName = 'PalletStickerMaxReprints';
+-- Rollback of step 8 (the app then uses the default of 4; an app before 1.12 ignores all of it):
+--   DROP INDEX IX_OffloadingLabelPrintLog_RequestId ON dbo.OffloadingLabelPrintLog;
+--   ALTER TABLE dbo.OffloadingLabelPrintLog DROP COLUMN RequestId, AttemptNo, PrinterStatus;
+--   DROP TABLE dbo.OffloadingSetting;
+
 -- Rollback of step 7 (app back to 1.10; pallets saved meanwhile stay normal pallets):
 --   DROP TABLE dbo.OffloadingBoxReservation; DROP TABLE dbo.OffloadingPalletReservation; DROP TABLE dbo.OffloadingLabelPrintLog;
 --   ALTER TABLE dbo.OffloadingBoxDetail DROP COLUMN BoxSource;

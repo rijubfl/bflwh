@@ -33,8 +33,16 @@ object OffloadingRepository {
     /** PdaMenuAccess id of the Supplier Boxes menu; checked again on the server at Save and Print. */
     const val MENU_ID = "nav_offloading_boxes"
 
-    /** PdaMenuAccess id needed to print a pallet sticker that was already printed. */
+    /** PdaMenuAccess id needed to print the sticker of a SAVED pallet again (Print > Print Pallet Label, reprint icon). */
     const val REPRINT_PERMISSION = "perm_supplier_boxes_reprint"
+
+    /**
+     * Reprints of a reserved pallet's sticker (before Save) allowed after its first print; any Supplier Boxes user may
+     * use them. Set per warehouse in BFLDATA.dbo.OffloadingSetting ([MAX_REPRINTS_SETTING]); this is the default.
+     */
+    const val DEFAULT_MAX_REPRINTS = 4
+    private const val MAX_REPRINTS_SETTING = "PalletStickerMaxReprints"
+    const val REPRINT_LIMIT_MESSAGE = "Maximum reprint limit reached. Contact your supervisor."
 
     /** Lock wait while another PDA reserves, generates or saves for the same container. */
     private const val LOCK_TIMEOUT_MS = 15_000
@@ -104,8 +112,15 @@ object OffloadingRepository {
         val verified: Boolean,
         val boxes: List<GeneratedBox>,
         /** An open pallet of this user / device / container / PO was taken up again instead of reserving a new one. */
-        val resumed: Boolean = false
+        val resumed: Boolean = false,
+        /** Reprints allowed after the first print (the warehouse setting). */
+        val maxReprints: Int = DEFAULT_MAX_REPRINTS
     ) {
+        /** Reprints used: stickers sent to a printer after the first one. A print that was not sent does not count. */
+        val reprintsUsed: Int get() = (printCount - 1).coerceAtLeast(0)
+
+        /** The first print and all allowed reprints are used: no more pallet stickers before Save. */
+        val reprintLimitReached: Boolean get() = printCount > maxReprints
         fun labelData() = PalletLabelData(
             containerNo = containerNo,
             palletNo = palletNo,
@@ -349,7 +364,8 @@ object OffloadingRepository {
             }
             inContainerTransaction(container) { conn ->
                 requireAccess(conn, user, MENU_ID, "You have no access to Offloading - Supplier Boxes")
-                loadReservation(conn, "r.SessionKey = ? and r.Status = 'OPEN'", sessionKey)
+                val maxReprints = maxReprints(conn)
+                (loadReservation(conn, "r.SessionKey = ? and r.Status = 'OPEN'", sessionKey)
                     ?: loadReservation(
                         conn,
                         "r.Status = 'OPEN' and r.UserId = ? and r.DeviceId = ? and r.ContNo = ? and r.PONo = ?",
@@ -382,9 +398,28 @@ object OffloadingRepository {
                         }
                         loadReservation(conn, "r.PalletNo = ?", palletNo)
                             ?: throw IllegalStateException("Reserved pallet $palletNo not found")
-                    }
+                    }).copy(maxReprints = maxReprints)
             }
         }
+
+    /**
+     * Reprints allowed for a reserved pallet's sticker: BFLDATA.dbo.OffloadingSetting [MAX_REPRINTS_SETTING]
+     * (0 to 20), or [DEFAULT_MAX_REPRINTS] when the setting (or its table) is missing or not a number.
+     */
+    private fun maxReprints(conn: Connection): Int {
+        // Checked first so a missing table never raises an error inside the caller's transaction.
+        val hasTable = conn.createStatement().use { st ->
+            st.executeQuery("select object_id('BFLDATA.dbo.OffloadingSetting', 'U')").use { rs -> rs.next() && rs.getObject(1) != null }
+        }
+        if (!hasTable) return DEFAULT_MAX_REPRINTS
+        val value = conn.prepareStatement(
+            "select SettingValue from BFLDATA.dbo.OffloadingSetting where SettingName = ?"
+        ).use { st ->
+            st.setString(1, MAX_REPRINTS_SETTING)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        }
+        return value?.trim()?.toIntOrNull()?.takeIf { it in 0..20 } ?: DEFAULT_MAX_REPRINTS
+    }
 
     /** The OPEN reservation [palletNo] of this session, or why it cannot be used. */
     private fun openReservation(conn: Connection, palletNo: String, sessionKey: String): PalletReservation {
@@ -415,27 +450,88 @@ object OffloadingRepository {
         "Pallet $palletNo was created meanwhile by another program (USA Pallets). Do not use its sticker: " +
             "remove it, Clear and Generate Pallet again. Please inform your supervisor"
 
+    /** The reserved pallet's sticker has used all its reprints ([REPRINT_LIMIT_MESSAGE]). */
+    class ReprintLimitException : IllegalStateException(REPRINT_LIMIT_MESSAGE)
+
     /**
-     * Print Pallet Sticker before Save: the reservation's label data, after the server checks (menu access; the
-     * reprint permission when the sticker was already sent). Reads only.
+     * Print / Reprint Pallet Sticker before Save: the reservation's label data, after the server checks (menu access,
+     * the reservation is open for this session, the number is not taken, and the reprint limit). Any Supplier Boxes
+     * user may reprint up to [PalletReservation.maxReprints] times; the count is the reservation's PrintCount, which
+     * only sent prints raise, so it survives app restarts. Reads only.
      */
     suspend fun reservedPalletPrint(palletNo: String, sessionKey: String): PalletReservation = withContext(Dispatchers.IO) {
         val user = DbSession.user ?: throw IllegalStateException("Not logged in")
         try {
             DbSession.connect().use { conn ->
                 requireAccess(conn, user, MENU_ID, "You have no access to Offloading - Supplier Boxes")
-                val r = openReservation(conn, palletNo, sessionKey)
+                val r = openReservation(conn, palletNo, sessionKey).copy(maxReprints = maxReprints(conn))
                 requireNotTaken(conn, r.palletNo)
-                if (r.printCount > 0) {
-                    requireAccess(
-                        conn, user, REPRINT_PERMISSION,
-                        "Pallet ${r.palletNo} sticker was already printed. Reprint needs the Offloading - Supplier Boxes Reprint permission, Please Contact IT"
-                    )
-                }
+                if (r.reprintLimitReached) throw ReprintLimitException()
                 r
             }
         } catch (e: SQLException) {
             throw setupError(e)
+        }
+    }
+
+    /**
+     * Audit of one Print / Reprint Pallet Sticker request (before Save): a row in OffloadingLabelPrintLog with the
+     * request id, attempt number (1 = first print) and the printer state; when [sent], the reservation's PrintCount
+     * goes up by one (it counts toward the reprint limit). A request id already logged is ignored, so a retry after
+     * a lost reply never counts twice. [printerStatus]: READY, UNKNOWN, OFFLINE, PAPER_OUT, HEAD_OPEN, ... .
+     */
+    suspend fun logPalletStickerPrint(
+        palletNo: String,
+        requestId: String,
+        attemptNo: Int,
+        reprint: Boolean,
+        sent: Boolean,
+        printerStatus: String,
+        error: String?,
+        printer: String
+    ) = withContext(Dispatchers.IO) {
+        val user = DbSession.user ?: return@withContext
+        DbSession.connect().use { conn ->
+            conn.autoCommit = false
+            try {
+                val logged = conn.prepareStatement(
+                    """
+                    insert into BFLDATA.dbo.OffloadingLabelPrintLog
+                        (LabelType, PalletNo, BoxNo, UserId, UserName, Printer, IsReprint, Status, Error, DeviceId,
+                         RequestId, AttemptNo, PrinterStatus)
+                    select 'PALLET', ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    where not exists (select 1 from BFLDATA.dbo.OffloadingLabelPrintLog with (updlock, holdlock)
+                                      where RequestId = ?)
+                    """.trimIndent()
+                ).use { st ->
+                    st.setString(1, palletNo)
+                    st.setInt(2, user.userId)
+                    st.setString(3, user.username)
+                    st.setString(4, printer.take(100))
+                    st.setBoolean(5, reprint)
+                    st.setString(6, if (sent) "SENT" else "FAILED")
+                    if (error == null) st.setNull(7, java.sql.Types.VARCHAR) else st.setString(7, error.take(500))
+                    st.setString(8, DbSession.deviceId)
+                    st.setString(9, requestId)
+                    st.setInt(10, attemptNo)
+                    st.setString(11, printerStatus.take(20))
+                    st.setString(12, requestId)
+                    st.executeUpdate() > 0
+                }
+                if (logged && sent) {
+                    conn.prepareStatement(
+                        "update BFLDATA.dbo.OffloadingPalletReservation set PrintCount = PrintCount + 1, LastPrintedOn = getdate() " +
+                            "where PalletNo = ?"
+                    ).use { st ->
+                        st.setString(1, palletNo)
+                        st.executeUpdate()
+                    }
+                }
+                conn.commit()
+            } catch (e: Exception) {
+                runCatching { conn.rollback() }
+                throw if (e is SQLException) setupError(e) else e
+            }
         }
     }
 
