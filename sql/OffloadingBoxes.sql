@@ -292,6 +292,86 @@ GO
 --   ALTER TABLE dbo.OffloadingLabelPrintLog DROP COLUMN RequestId, AttemptNo, PrinterStatus;
 --   DROP TABLE dbo.OffloadingSetting;
 
+-- 9. Reuse of cancelled pallet numbers that were never printed (app 1.13+). Replaces the step 7 rule "a reserved
+--    number is never given out again" for one case only: a CANCELLED reservation proven never printed. Generate Pallet
+--    then gives out the lowest such sequence of the container (formatted with the current PO, e.g. AEINT7475-487828/002
+--    for a cancelled AEINT7475-487827/002), else the next sequence after every saved pallet and every reservation.
+--    Proof of "never printed": PrintTracked = 1 (row made by 1.13+, which records every print request BEFORE the
+--    label can reach a printer) AND PrintRequestedOn IS NULL AND PrintCount = 0 AND no LastPrintedOn / VerifiedOn /
+--    OffloadId AND no OffloadingLabelPrintLog or OffloadingBoxReservation row. Rows made by older apps (PrintTracked
+--    = 0) cannot prove it and are never reused. The sequence must also be absent from USA.dbo.UsaPallets and the
+--    Supplier Boxes scan record. All under the container lock (sp_getapplock), as Generate and Save already are.
+--    Reuse reopens the same row (one row per container + sequence, unique index below); its earlier state is copied
+--    to OffloadingPalletReservationHistory first. Additive only: an app before 1.13 ignores all of it.
+IF COL_LENGTH('dbo.OffloadingPalletReservation', 'PrintTracked') IS NULL
+    ALTER TABLE dbo.OffloadingPalletReservation
+        ADD PrintTracked BIT NOT NULL CONSTRAINT DF_OffloadingPalletReservation_PrintTracked DEFAULT (0);
+IF COL_LENGTH('dbo.OffloadingPalletReservation', 'PrintRequestedOn') IS NULL
+    ALTER TABLE dbo.OffloadingPalletReservation ADD PrintRequestedOn DATETIME NULL;   -- first print request
+IF COL_LENGTH('dbo.OffloadingPalletReservation', 'ReuseCount') IS NULL
+    ALTER TABLE dbo.OffloadingPalletReservation
+        ADD ReuseCount INT NOT NULL CONSTRAINT DF_OffloadingPalletReservation_ReuseCount DEFAULT (0);
+GO
+IF OBJECT_ID('dbo.OffloadingPalletReservationHistory', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OffloadingPalletReservationHistory (
+        HistoryId        INT IDENTITY(1, 1) NOT NULL CONSTRAINT PK_OffloadingPalletReservationHistory PRIMARY KEY,
+        PalletNo         VARCHAR(30)  NOT NULL,            -- the cancelled reservation as it was before reuse
+        ContNo           VARCHAR(50)  NOT NULL,
+        PONo             VARCHAR(50)  NOT NULL,
+        Seq              INT          NOT NULL,
+        GroupName        VARCHAR(100) NULL,
+        Remarks          VARCHAR(250) NOT NULL,
+        Status           VARCHAR(10)  NOT NULL,
+        SessionKey       VARCHAR(36)  NOT NULL,
+        UserId           INT          NOT NULL,
+        UserName         VARCHAR(50)  NOT NULL,
+        MainUserId       INT          NULL,
+        DeviceId         VARCHAR(64)  NOT NULL,
+        ReservedOn       DATETIME     NOT NULL,
+        PrintCount       INT          NOT NULL,
+        ClosedOn         DATETIME     NULL,
+        ClosedBy         VARCHAR(50)  NULL,
+        ReusedAsPalletNo VARCHAR(30)  NOT NULL,            -- the number given out again (same sequence)
+        ReusedSessionKey VARCHAR(36)  NOT NULL,
+        ReusedBy         VARCHAR(50)  NOT NULL,
+        ReusedOn         DATETIME     NOT NULL CONSTRAINT DF_OffloadingPalletReservationHistory_ReusedOn DEFAULT (GETDATE())
+    );
+    CREATE INDEX IX_OffloadingPalletReservationHistory_ContNo ON dbo.OffloadingPalletReservationHistory (ContNo, Seq);
+END
+GO
+-- One reservation row per container + sequence (the sequence is shared by all POs of the container). Created only
+-- when the existing rows allow it; otherwise the duplicates are listed and IT must resolve them first.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_OffloadingPalletReservation_ContSeq'
+                                          AND object_id = OBJECT_ID('dbo.OffloadingPalletReservation'))
+BEGIN
+    IF EXISTS (SELECT 1 FROM dbo.OffloadingPalletReservation GROUP BY ContNo, Seq HAVING COUNT(*) > 1)
+    BEGIN
+        PRINT 'UX_OffloadingPalletReservation_ContSeq NOT created: duplicate ContNo + Seq rows:';
+        SELECT ContNo, Seq, COUNT(*) AS Rows FROM dbo.OffloadingPalletReservation GROUP BY ContNo, Seq HAVING COUNT(*) > 1;
+    END
+    ELSE
+        CREATE UNIQUE INDEX UX_OffloadingPalletReservation_ContSeq ON dbo.OffloadingPalletReservation (ContNo, Seq);
+END
+GO
+GRANT SELECT, INSERT ON dbo.OffloadingPalletReservationHistory TO BFLPDA;
+GO
+-- Rows cancelled before 1.13 are never reused automatically (no record of their print requests). Only after checking
+-- that NO sticker of a pallet exists, IT may release such a row (it must have no print log and no box labels):
+--   UPDATE r SET PrintTracked = 1 FROM dbo.OffloadingPalletReservation r
+--   WHERE r.PalletNo = '<PalletNo>' AND r.Status = 'CANCELLED' AND r.PrintCount = 0 AND r.LastPrintedOn IS NULL
+--     AND r.VerifiedOn IS NULL AND r.OffloadId IS NULL AND r.PrintRequestedOn IS NULL
+--     AND NOT EXISTS (SELECT 1 FROM dbo.OffloadingLabelPrintLog l WHERE l.PalletNo = r.PalletNo)
+--     AND NOT EXISTS (SELECT 1 FROM dbo.OffloadingBoxReservation b WHERE b.PalletNo = r.PalletNo);
+-- Reused numbers:
+--   SELECT * FROM dbo.OffloadingPalletReservationHistory ORDER BY ReusedOn DESC;
+-- Rollback of step 9 (the app then gives out the next number only, as 1.12; history is lost with the table):
+--   DROP INDEX UX_OffloadingPalletReservation_ContSeq ON dbo.OffloadingPalletReservation;
+--   DROP TABLE dbo.OffloadingPalletReservationHistory;
+--   ALTER TABLE dbo.OffloadingPalletReservation DROP CONSTRAINT DF_OffloadingPalletReservation_PrintTracked;
+--   ALTER TABLE dbo.OffloadingPalletReservation DROP CONSTRAINT DF_OffloadingPalletReservation_ReuseCount;
+--   ALTER TABLE dbo.OffloadingPalletReservation DROP COLUMN PrintTracked, PrintRequestedOn, ReuseCount;
+
 -- Rollback of step 7 (app back to 1.10; pallets saved meanwhile stay normal pallets):
 --   DROP TABLE dbo.OffloadingBoxReservation; DROP TABLE dbo.OffloadingPalletReservation; DROP TABLE dbo.OffloadingLabelPrintLog;
 --   ALTER TABLE dbo.OffloadingBoxDetail DROP COLUMN BoxSource;

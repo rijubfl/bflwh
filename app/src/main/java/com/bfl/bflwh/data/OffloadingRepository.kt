@@ -6,6 +6,7 @@ import com.bfl.bflwh.data.pallet.BoxLabel
 import com.bfl.bflwh.data.pallet.BoxLabelData
 import com.bfl.bflwh.data.pallet.PalletLabelData
 import com.bfl.bflwh.data.pallet.PalletNumbers
+import com.bfl.bflwh.data.pallet.PalletReuse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.sql.Connection
@@ -321,21 +322,145 @@ object OffloadingRepository {
     // ---------------------------------------------------------------- pallet number
 
     /**
-     * Pallet numbers of the container in every pallet source: USA.dbo.UsaPallets, the Supplier Boxes scans and every
-     * reservation (any status: a reserved number may be printed, so it is never given out again).
+     * Saved pallet numbers of the container: USA.dbo.UsaPallets (the authority; also rows whose Pallet No starts with
+     * the container under another Contno, as UsaPallets' key is the Pallet No text) and the Supplier Boxes scan
+     * record (header and boxes). The container is letters and digits only, so the LIKE patterns have no wildcards.
      */
-    private fun existingPalletNos(conn: Connection, containerNo: String): List<String> = conn.prepareStatement(
-        "select PalletNo from USA.dbo.UsaPallets where Contno = ? and PalletNo like '%/%' " +
-            "union all " +
-            "select distinct d.PalletNo from BFLDATA.dbo.OffloadingBoxDetail d " +
-            "join BFLDATA.dbo.OffloadingBoxHeader h on h.OffloadId = d.OffloadId where h.ContNo = ? and d.PalletNo is not null " +
-            "union all " +
-            "select PalletNo from BFLDATA.dbo.OffloadingPalletReservation where ContNo = ?"
+    private fun savedPalletNos(conn: Connection, containerNo: String): List<String> = conn.prepareStatement(
+        "select PalletNo from USA.dbo.UsaPallets where (Contno = ? or PalletNo like ? or PalletNo like ?) and PalletNo like '%/%' " +
+            "union " +
+            "select PalletNo from BFLDATA.dbo.OffloadingBoxHeader where ContNo = ? and PalletNo is not null " +
+            "union " +
+            "select d.PalletNo from BFLDATA.dbo.OffloadingBoxDetail d " +
+            "join BFLDATA.dbo.OffloadingBoxHeader h on h.OffloadId = d.OffloadId where h.ContNo = ? and d.PalletNo is not null"
     ).use { st ->
         st.setString(1, containerNo)
-        st.setString(2, containerNo)
-        st.setString(3, containerNo)
+        st.setString(2, "$containerNo-%")
+        st.setString(3, "$containerNo/%")
+        st.setString(4, containerNo)
+        st.setString(5, containerNo)
         st.executeQuery().use { rs -> buildList { while (rs.next()) rs.getString(1)?.let(::add) } }
+    }
+
+    /**
+     * Pallet number reuse needs SQL step 9 (PrintTracked, PrintRequestedOn, ReuseCount and the history table).
+     * Without it nothing is reused and print requests are not recorded: the numbers keep going up, as before 1.13.
+     */
+    private fun reuseSupported(conn: Connection): Boolean = conn.createStatement().use { st ->
+        st.executeQuery(
+            "select case when col_length('BFLDATA.dbo.OffloadingPalletReservation', 'PrintTracked') is not null " +
+                "and col_length('BFLDATA.dbo.OffloadingPalletReservation', 'PrintRequestedOn') is not null " +
+                "and col_length('BFLDATA.dbo.OffloadingPalletReservation', 'ReuseCount') is not null " +
+                "and object_id('BFLDATA.dbo.OffloadingPalletReservationHistory', 'U') is not null then 1 else 0 end"
+        ).use { rs -> rs.next() && rs.getInt(1) == 1 }
+    }
+
+    /**
+     * Every reservation of the container (any status), with what is known about its prints. Read with update locks
+     * held to the end of the Generate transaction (inside the container lock as well).
+     */
+    private fun containerReservations(conn: Connection, containerNo: String, reuse: Boolean): List<PalletReuse.Reservation> {
+        val tracked = if (reuse) "r.PrintTracked" else "0"
+        val requested = if (reuse) "case when r.PrintRequestedOn is null then 0 else 1 end" else "1"
+        return conn.prepareStatement(
+            """
+            select r.PalletNo, r.Seq, r.Status, r.PrintCount,
+                   Printed = case when r.LastPrintedOn is null then 0 else 1 end,
+                   Verified = case when r.VerifiedOn is null then 0 else 1 end,
+                   Saved = case when r.OffloadId is null then 0 else 1 end,
+                   PrintTracked = $tracked,
+                   PrintRequested = $requested,
+                   BoxLabels = case when exists (select 1 from BFLDATA.dbo.OffloadingBoxReservation b where b.PalletNo = r.PalletNo)
+                                    then 1 else 0 end,
+                   PrintLog = case when exists (select 1 from BFLDATA.dbo.OffloadingLabelPrintLog l where l.PalletNo = r.PalletNo)
+                                   then 1 else 0 end
+            from BFLDATA.dbo.OffloadingPalletReservation r with (updlock, holdlock)
+            where r.ContNo = ?
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, containerNo)
+            st.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        add(
+                            PalletReuse.Reservation(
+                                palletNo = rs.getString("PalletNo").orEmpty().trim(),
+                                seq = rs.getInt("Seq"),
+                                status = rs.getString("Status").orEmpty().trim(),
+                                printTracked = rs.getInt("PrintTracked") == 1,
+                                printRequested = rs.getInt("PrintRequested") == 1,
+                                printCount = rs.getInt("PrintCount"),
+                                printed = rs.getInt("Printed") == 1,
+                                verified = rs.getInt("Verified") == 1,
+                                saved = rs.getInt("Saved") == 1,
+                                hasBoxLabels = rs.getInt("BoxLabels") == 1,
+                                hasPrintLog = rs.getInt("PrintLog") == 1
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Gives the cancelled, never printed reservation [old] to this session as [palletNo] (same sequence; the PO may
+     * differ). Its state before is copied to OffloadingPalletReservationHistory first, then the row is reopened in
+     * place, so the container keeps one row per sequence. The update repeats every never-printed condition: if any
+     * no longer holds, nothing is changed and the whole Generate is rolled back.
+     */
+    private fun reuseReservation(
+        conn: Connection, old: PalletReuse.Reservation, palletNo: String, container: String, po: String, remarks: String,
+        sessionKey: String, user: User
+    ) {
+        conn.prepareStatement(
+            """
+            insert into BFLDATA.dbo.OffloadingPalletReservationHistory
+                (PalletNo, ContNo, PONo, Seq, GroupName, Remarks, Status, SessionKey, UserId, UserName, MainUserId,
+                 DeviceId, ReservedOn, PrintCount, ClosedOn, ClosedBy, ReusedAsPalletNo, ReusedSessionKey, ReusedBy)
+            select PalletNo, ContNo, PONo, Seq, GroupName, Remarks, Status, SessionKey, UserId, UserName, MainUserId,
+                   DeviceId, ReservedOn, PrintCount, ClosedOn, ClosedBy, ?, ?, ?
+            from BFLDATA.dbo.OffloadingPalletReservation
+            where PalletNo = ? and Status = 'CANCELLED'
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, palletNo)
+            st.setString(2, sessionKey)
+            st.setString(3, user.username)
+            st.setString(4, old.palletNo)
+            if (st.executeUpdate() != 1) throw IllegalStateException("Pallet ${old.palletNo} changed meanwhile, please Generate Pallet again")
+        }
+        val reopened = conn.prepareStatement(
+            """
+            update r set PalletNo = ?, PONo = ?, GroupName = ?, Remarks = ?, Status = 'OPEN', SessionKey = ?,
+                         UserId = ?, UserName = ?, MainUserId = ?, DeviceId = ?, ReservedOn = getdate(),
+                         PrintCount = 0, LastPrintedOn = null, VerifiedOn = null, OffloadId = null,
+                         ClosedOn = null, ClosedBy = null, PrintTracked = 1, PrintRequestedOn = null,
+                         ReuseCount = r.ReuseCount + 1
+            from BFLDATA.dbo.OffloadingPalletReservation r
+            where r.PalletNo = ? and r.ContNo = ? and r.Seq = ? and r.Status = 'CANCELLED'
+              and r.PrintTracked = 1 and r.PrintRequestedOn is null and r.PrintCount = 0 and r.LastPrintedOn is null
+              and r.VerifiedOn is null and r.OffloadId is null
+              and not exists (select 1 from BFLDATA.dbo.OffloadingBoxReservation b where b.PalletNo = r.PalletNo)
+              and not exists (select 1 from BFLDATA.dbo.OffloadingLabelPrintLog l where l.PalletNo = r.PalletNo)
+            """.trimIndent()
+        ).use { st ->
+            val group = groupName(conn, container)
+            st.setString(1, palletNo)
+            st.setString(2, po)
+            if (group.isEmpty()) st.setNull(3, java.sql.Types.VARCHAR) else st.setString(3, group)
+            st.setString(4, remarks)
+            st.setString(5, sessionKey)
+            st.setInt(6, user.userId)
+            st.setString(7, user.username)
+            st.setInt(8, user.mainUserId)
+            st.setString(9, DbSession.deviceId)
+            st.setString(10, old.palletNo)
+            st.setString(11, container)
+            st.setInt(12, old.seq)
+            st.executeUpdate()
+        }
+        if (reopened != 1) throw IllegalStateException("Pallet ${old.palletNo} changed meanwhile, please Generate Pallet again")
     }
 
     /**
@@ -346,6 +471,11 @@ object OffloadingRepository {
      * A retried request ([sessionKey] already reserved, e.g. the reply was lost) returns the same pallet. An OPEN
      * pallet of the same user, device, container and PO (the app was closed before Save) is taken up again
      * ([PalletReservation.resumed]) instead of using up another number; its printed sticker stays valid.
+     *
+     * Otherwise (app 1.13+, SQL step 9) the lowest sequence of a cancelled reservation of the container that was never
+     * printed is given out again under this PO ([PalletReuse.reusable]); if there is none, the next sequence after
+     * every saved pallet and every reservation ([PalletReuse.nextSequence]). Printed, possibly printed, saved and
+     * reserved sequences are never given out again.
      */
     suspend fun reservePallet(containerNo: String, poNo: String, remarks: String, sessionKey: String): PalletReservation =
         withContext(Dispatchers.IO) {
@@ -372,14 +502,30 @@ object OffloadingRepository {
                         user.userId, DbSession.deviceId, container, po
                     )?.copy(resumed = true)
                     ?: run {
-                        val palletNo = PalletNumbers.format(container, po, PalletNumbers.nextSequence(existingPalletNos(conn, container)))
+                        // Saved pallets and every reservation of the container, read under the container lock.
+                        val reuse = reuseSupported(conn)
+                        val saved = savedPalletNos(conn, container)
+                        val reservations = containerReservations(conn, container, reuse)
+                        val old = if (reuse) PalletReuse.reusable(saved, reservations) else null
+                        if (old != null) {
+                            // A cancelled number that was never printed: given out again, formatted with this PO.
+                            val palletNo = PalletNumbers.format(container, po, old.seq)
+                            PalletNumbers.palletProblem(palletNo)?.let { throw IllegalStateException(it) }
+                            requireNotTaken(conn, palletNo)
+                            reuseReservation(conn, old, palletNo, container, po, text, sessionKey, user)
+                            return@run loadReservation(conn, "r.PalletNo = ?", palletNo)
+                                ?: throw IllegalStateException("Reserved pallet $palletNo not found")
+                        }
+                        val palletNo = PalletNumbers.format(container, po, PalletReuse.nextSequence(saved, reservations))
                         PalletNumbers.palletProblem(palletNo)?.let { throw IllegalStateException(it) }
+                        // PrintTracked = 1 (app 1.13+, step 9): every print request of it is recorded, so if it is
+                        // cancelled without one, its number can be proven unprinted and given out again.
                         conn.prepareStatement(
                             """
                             insert into BFLDATA.dbo.OffloadingPalletReservation
                                 (PalletNo, ContNo, PONo, Seq, GroupName, Remarks, Status, SessionKey,
-                                 UserId, UserName, MainUserId, DeviceId)
-                            values (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)
+                                 UserId, UserName, MainUserId, DeviceId${if (reuse) ", PrintTracked" else ""})
+                            values (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?${if (reuse) ", 1" else ""})
                             """.trimIndent()
                         ).use { st ->
                             val group = groupName(conn, container)
@@ -457,7 +603,11 @@ object OffloadingRepository {
      * Print / Reprint Pallet Sticker before Save: the reservation's label data, after the server checks (menu access,
      * the reservation is open for this session, the number is not taken, and the reprint limit). Any Supplier Boxes
      * user may reprint up to [PalletReservation.maxReprints] times; the count is the reservation's PrintCount, which
-     * only sent prints raise, so it survives app restarts. Reads only.
+     * only sent prints raise, so it survives app restarts.
+     *
+     * Before the label data is returned (so before anything can reach a printer) the request is recorded
+     * (PrintRequestedOn, SQL step 9): from then on the pallet's number is never given out again, even if this print
+     * fails or its outcome is unknown. If that cannot be recorded, nothing is printed.
      */
     suspend fun reservedPalletPrint(palletNo: String, sessionKey: String): PalletReservation = withContext(Dispatchers.IO) {
         val user = DbSession.user ?: throw IllegalStateException("Not logged in")
@@ -467,6 +617,18 @@ object OffloadingRepository {
                 val r = openReservation(conn, palletNo, sessionKey).copy(maxReprints = maxReprints(conn))
                 requireNotTaken(conn, r.palletNo)
                 if (r.reprintLimitReached) throw ReprintLimitException()
+                if (reuseSupported(conn)) {
+                    conn.prepareStatement(
+                        "update BFLDATA.dbo.OffloadingPalletReservation set PrintRequestedOn = isnull(PrintRequestedOn, getdate()) " +
+                            "where PalletNo = ? and Status = 'OPEN' and SessionKey = ?"
+                    ).use { st ->
+                        st.setString(1, r.palletNo)
+                        st.setString(2, sessionKey)
+                        if (st.executeUpdate() != 1) {
+                            throw IllegalStateException("Pallet ${r.palletNo} changed meanwhile. Please Clear and Generate Pallet again")
+                        }
+                    }
+                }
                 r
             }
         } catch (e: SQLException) {
@@ -721,8 +883,9 @@ object OffloadingRepository {
         }
 
     /**
-     * Clear of an unsaved pallet: the reservation and its open generated labels become CANCELLED. Their numbers are
-     * never given out again (a printed sticker of them must be removed). Nothing operational is touched.
+     * Clear of an unsaved pallet: the reservation and its open generated labels become CANCELLED. A number proven never
+     * printed may be given out again by Generate Pallet ([PalletReuse]); any other keeps its number for good (a printed
+     * sticker of it must be removed). The row and its history stay. Nothing operational is touched.
      */
     suspend fun cancelReservation(palletNo: String, sessionKey: String) = withContext(Dispatchers.IO) {
         val user = DbSession.user ?: throw IllegalStateException("Not logged in")
