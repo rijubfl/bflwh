@@ -114,9 +114,6 @@ class OffloadingBoxesViewModel : ViewModel() {
     /** Scanned boxes, in scan order. */
     var boxes by mutableStateOf<List<ScannedBox>>(emptyList())
         private set
-    /** Box not under the selected PO, waiting for "add it as Excess Box?" Yes / No. */
-    var pendingExcess by mutableStateOf<String?>(null)
-        private set
     var saving by mutableStateOf(false)
         private set
     var printing by mutableStateOf(false)
@@ -591,8 +588,8 @@ class OffloadingBoxesViewModel : ViewModel() {
     /**
      * Box scanned / Enter / add button. Refused until the pallet sticker is verified, when blank, already scanned,
      * already saved, or a generated label of another pallet. A generated label of this pallet is added as Generated
-     * (it was made for a box of this PO). Under the selected PO -> Matched; not under it -> asks to add it as Excess
-     * ([pendingExcess]). Container not found -> Matched (cannot be checked).
+     * (it was made for a box of this PO). Under the selected PO -> Matched; not under it -> Excess, added straight
+     * away without a confirmation. Container not found -> Matched (cannot be checked).
      */
     fun addBox() {
         // Only surrounding whitespace / scanner suffix is dropped; '-', '/', zeros are kept.
@@ -636,39 +633,19 @@ class OffloadingBoxesViewModel : ViewModel() {
             error = "Box $box is not a generated label of this pallet. Use Generate Box Stickers"
             return
         }
+        // The PO's boxes were loaded with the container (a failed lookup leaves the container not ready, so the
+        // scan is refused above and never classified). Not under the selected PO -> Excess, no confirmation.
         val expected = expectedBoxes[poNo]
         if (containerStatus == ContainerStatus.FOUND && (expected == null || key !in expected)) {
-            pendingExcess = box
+            accept(ScannedBox(box, LocalDateTime.now(), BoxType.EXCESS, excessBy = currentUser(), scannedBy = currentUser()))
         } else {
             accept(ScannedBox(box, LocalDateTime.now(), BoxType.NORMAL, scannedBy = currentUser()))
         }
     }
 
-    /** "Add it as Excess Box?" Yes: added as Excess with who added it and the optional reason. */
-    fun confirmExcess(reason: String) {
-        val box = pendingExcess ?: return
-        pendingExcess = null
-        if (isScanned(box) || palletState != PalletState.VERIFIED) return
-        accept(
-            ScannedBox(
-                boxNo = box,
-                scannedAt = LocalDateTime.now(),
-                type = BoxType.EXCESS,
-                excessReason = reason.trim(),
-                excessBy = currentUser(),
-                scannedBy = currentUser()
-            )
-        )
-    }
-
     private fun accept(box: ScannedBox) {
         boxes = boxes + box
         lastAccepted = boxKey(box.boxNo) to SystemClock.elapsedRealtime()
-    }
-
-    /** "Add it as Excess Box?" No: the box is not added. */
-    fun cancelExcess() {
-        pendingExcess = null
     }
 
     /**
@@ -866,7 +843,6 @@ class OffloadingBoxesViewModel : ViewModel() {
     fun newPallet() {
         boxNo = ""
         boxes = emptyList()
-        pendingExcess = null
         palletNo = ""
         palletState = PalletState.NONE
         palletPrintCount = 0

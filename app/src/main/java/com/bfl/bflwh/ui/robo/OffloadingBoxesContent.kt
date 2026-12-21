@@ -220,12 +220,6 @@ fun OffloadingBoxesContent(
     LaunchedEffect(vm.containerStatus) {
         if (vm.containerReady) focusNext()
     }
-    // Excess Box dialog: take focus off the Box No field behind it. While that scan field (Keyboard Enable off)
-    // keeps focus, every keyboard show is dropped, so the dialog's Reason field could not be typed in.
-    // Focus goes back to Box No when the dialog closes (Yes / No).
-    LaunchedEffect(vm.pendingExcess) {
-        if (vm.pendingExcess != null) focusManager.clearFocus(force = true)
-    }
 
     // Fixed screen: header fields, counters and buttons stay put and the grid takes the height left (it alone
     // scrolls). When that height is too small (small screen, or the keyboard open for Remarks / Container No), the
@@ -374,7 +368,7 @@ fun OffloadingBoxesContent(
                 onValueChange = vm::onBoxChange,
                 onScan = {
                     vm.addBox()
-                    if (vm.pendingExcess == null) focusBox()
+                    focusBox()
                 },
                 icon = Icons.Filled.Inventory2,
                 enabled = vm.canScanBoxes,
@@ -482,21 +476,6 @@ fun OffloadingBoxesContent(
             )
         }
     }
-    }
-
-    vm.pendingExcess?.let { box ->
-        ExcessBoxDialog(
-            boxNo = box,
-            poNo = vm.poNo,
-            onYes = { reason ->
-                vm.confirmExcess(reason)
-                focusBox()
-            },
-            onNo = {
-                vm.cancelExcess()
-                focusBox()
-            }
-        )
     }
 
     if (confirmSave) {
@@ -1124,40 +1103,6 @@ private fun BoxStickersDialog(
             Spacer(Modifier.height(6.dp))
             Text(it, color = DangerRed, style = MaterialTheme.typography.bodySmall)
         }
-    }
-}
-
-/** "Box does not exist under selected PO. Add it as Excess Box?" with an optional reason. */
-@Composable
-private fun ExcessBoxDialog(boxNo: String, poNo: String, onYes: (String) -> Unit, onNo: () -> Unit) {
-    var reason by remember(boxNo) { mutableStateOf("") }
-    BflDialog(
-        title = "Excess Box",
-        message = "Box $boxNo does not exist under selected PO${if (poNo.isNotBlank()) " $poNo" else ""}.\n" +
-            "Do you want to add it as Excess Box?",
-        kind = DialogKind.Warning,
-        confirmText = "Yes",
-        dismissText = "No",
-        dismissible = false,
-        onConfirm = { onYes(reason) },
-        onDismiss = onNo
-    ) {
-        TextField(
-            value = reason,
-            onValueChange = { if (it.length <= 500) reason = it },
-            label = { Text("Reason (optional)") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, capitalization = KeyboardCapitalization.Sentences),
-            keyboardActions = KeyboardActions(onDone = { onYes(reason) }),
-            shape = FieldShape,
-            colors = TextFieldDefaults.colors(
-                focusedContainerColor = Color(0xFFF5F5F5),
-                unfocusedContainerColor = Color(0xFFF5F5F5),
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
     }
 }
 
