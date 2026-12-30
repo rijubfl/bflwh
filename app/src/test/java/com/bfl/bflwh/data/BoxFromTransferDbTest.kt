@@ -37,21 +37,26 @@ class BoxFromTransferDbTest {
     private fun value(sql: String): String? = conn.createStatement().use { s -> s.executeQuery(sql).use { if (it.next()) it.getString(1) else null } }
     private fun count(table: String) = value("select count(*) from USA.dbo.$table")!!.toInt()
 
+    private fun next(c: Connection = conn) = BoxFromTransferRepository.latestBoxNoPlusOne(c, "S", LocalDate.now().year)
     private fun save(t: Transfer, c: Connection = conn, u: User = user, retry: Boolean = false) =
         BoxFromTransferRepository.saveBox(c, t, u, "BFLKSAR1", "S", retry)
     private fun find(no: String, shop: Shop = ksa) = BoxFromTransferRepository.findTransfer(conn, shop, no)
 
-    private fun transfer(no: String, vararg lines: Pair<String, String>, db: String = "BFLKSA", lpm: String = "'20270101'") {
+    private fun transfer(no: String, vararg lines: Pair<String, String>, db: String = "BFLKSA", lpm: String = "'20270101'", log: Boolean = true) {
         exec("insert into $db.dbo.TransferHeader (TrfNo, TrfDate, StoreIssue, LpmDt) values ('$no', getdate(), 'R26/334456', $lpm)")
         lines.forEach { (item, qty) -> exec("insert into $db.dbo.TransferDetail (TrfNo, ItemCode, Quantity) values ('$no', '$item', $qty)") }
+        if (log) log(no, lines.sumOf { it.second.toDouble() }.toInt())
     }
+
+    private fun log(no: String, qty: Int, status: String = "N") =
+        exec("insert into BFLDATA.dbo.BuildBoxTransferLog (GINno, trfno, Qty, whouse, Remarks, status) values (1, '$no', $qty, 'JAFZA', '', '$status')")
 
     @Before
     fun setUp() {
         assumeTrue("BFLWH_TEST_DB not set", !url.isNullOrBlank())
         conn = open()
         check(value("select cast(serverproperty('IsLocalDB') as int)") == "1") { "Only a LocalDB server may be used for this test" }
-        listOf("USA.dbo.UPCBoxHead", "USA.dbo.UPCBoxDet", "BFLKSA.dbo.TransferHeader", "BFLKSA.dbo.TransferDetail",
+        listOf("BFLDATA.dbo.BuildBoxTransferLog", "USA.dbo.UPCBoxHead", "USA.dbo.UPCBoxDet", "BFLKSA.dbo.TransferHeader", "BFLKSA.dbo.TransferDetail",
             "BFLDUBAI.dbo.TransferHeader", "BFLDUBAI.dbo.TransferDetail").forEach { exec("delete from $it") }
     }
 
@@ -61,7 +66,7 @@ class BoxFromTransferDbTest {
     }
 
     @Test
-    fun `saves header and every line as the existing auto boxes`() {
+    fun `saves the header fields and one line per item`() {
         transfer("FH0000001", "111" to "1", "222" to "1", "222" to "2")
         val t = find("FH0000001")
         assertEquals(2, t.items)
@@ -71,25 +76,52 @@ class BoxFromTransferDbTest {
         val head = value(
             "select concat(NewPallet,'|',PreparedBy,'|',Remarks,'|',Userid,'|',PalletType,'|',Closed,'|',GroupCode,'|',OldBoxNo,'|'," +
                 "Prepared1,'|',Prepared2,'|',WHouse,'|',FWType,'|',FPreparedBy,'|',FPalletType,'|',ISize,'|',Gender,'|',ToteID,'|'," +
-                "convert(varchar,LPMDt,112),'|',isnull(OraPoNo,'null'),'|',case when TrnDate=cast(getdate() as date) then 'today' end,'|',len(Time1)) " +
+                "case when LPMDt=cast(getdate() as date) then 'today' end,'|',isnull(OraPoNo,'null'),'|',case when TrnDate=cast(getdate() as date) then 'today' end,'|',len(Time1)) " +
                 "from USA.dbo.UPCBoxHead"
         )
-        assertEquals("|11242|KSA transfer AutoBox-Create|7|R1|N|||0|0|BFLKSAR1||FH0000001|R1|||R26/334456|20270101|null|today|8", head)
-        assertEquals(3, count("UPCBoxDet"))
-        assertEquals("3", value("select count(*) from USA.dbo.UPCBoxDet where BoxNo='$box' and UPC=ItemCode and QtyIssued=0 and Status='' " +
+        assertEquals("|11242|KSA transfer AutoBox-Create|7|R1|N||FH0000001|7|7|BFLKSAR1||7|R1|||R26/334456|today|null|today|8", head)
+        assertEquals("111=1,222=3", items(box))
+        assertEquals("2", value("select count(*) from USA.dbo.UPCBoxDet where BoxNo='$box' and UPC=ItemCode and QtyIssued=0 and Status='' " +
             "and imgfile is null and StoreId is null and PoNo is null"))
-        val label = BoxFromTransferRepository.boxLabel(conn, box, "FH0000001", ksa.name)
+        val label = BoxFromTransferRepository.boxLabel(conn, box, "FH0000001")
         assertEquals(box, label.boxNo)
-        assertEquals("FH0000001", label.containerNo)
-        BoxFromTransferRepository.boxLabel(conn, box, "FH0000001", ksa.name)
+        assertEquals("R1/R1", label.boxType)
+        assertEquals("saved quantity", 4L, label.quantity)
+        assertEquals("11242", label.preparedBy)
+        assertEquals("KSA transfer AutoBox-Create", label.remarks)
+        assertEquals(value("select convert(varchar(10), TrnDate, 120) + ' ' + Time1 from USA.dbo.UPCBoxHead"),
+            label.createdAt.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))
+        assertEquals("reprint is the same", label, BoxFromTransferRepository.boxLabel(conn, box, "FH0000001"))
         assertEquals("printing creates nothing", 1, count("UPCBoxHead"))
     }
 
+    private fun items(box: String) = conn.createStatement().use { s ->
+        s.executeQuery("select ItemCode, Qty from USA.dbo.UPCBoxDet where BoxNo='$box' order by ItemCode").use { rs ->
+            buildList { while (rs.next()) add(rs.getString(1) + "=" + rs.getInt(2)) }.joinToString(",")
+        }
+    }
+
     @Test
-    fun `no LPM date gives the first day of this month`() {
-        transfer("FH0000002", "111" to "1", lpm = "null")
-        save(find("FH0000002"))
-        assertEquals(LocalDate.now().withDayOfMonth(1).toString(), value("select convert(varchar(10), LPMDt, 120) from USA.dbo.UPCBoxHead"))
+    fun `quantities are summed per item code`() {
+        transfer("FH0000002", "ITEM001" to "5", "ITEM002" to "8", "ITEM001" to "10", lpm = "null")
+        val t = find("FH0000002")
+        assertEquals(2, t.items)
+        assertEquals(23L, t.quantity)
+        assertEquals("ITEM001=15,ITEM002=8", items(save(t)))
+    }
+
+    @Test
+    fun `boxes with the transfer in FPreparedBy count too, a user id there does not`() {
+        transfer("FH0000030", "111" to "1")
+        exec("insert into USA.dbo.UPCBoxHead (BoxNo, FPreparedBy, OldBoxNo) values ('S$yy/000900', 'FH0000030', '')")
+        val e = assertThrows(AlreadyBoxedException::class.java) { find("FH0000030") }
+        assertTrue(e.message!!.startsWith("A box has already been generated for this Transfer Number."))
+        assertThrows(AlreadyBoxedException::class.java) { save(Transfer(ksa, "FH0000030", 1, 1)) }
+        transfer("7", "111" to "1") // same number as the user id in FPreparedBy of a box from another transfer
+        transfer("FH0000031", "111" to "1")
+        save(find("FH0000031"))
+        save(find("7"))
+        assertThrows(AlreadyBoxedException::class.java) { find("7") }
     }
 
     @Test
@@ -117,7 +149,7 @@ class BoxFromTransferDbTest {
     @Test
     fun `a transfer is boxed once, whatever the shop`() {
         transfer("FB0000001", "111" to "1")
-        transfer("FB0000001", "999" to "5", db = "BFLDUBAI")
+        transfer("FB0000001", "999" to "1", db = "BFLDUBAI", log = false)
         val t = find("FB0000001")
         val other = find("FB0000001", dubai)
         val box = save(t)
@@ -144,7 +176,7 @@ class BoxFromTransferDbTest {
         assertThrows(SQLException::class.java) { save(t) }
         assertEquals(0, count("UPCBoxHead"))
         assertEquals(0, count("UPCBoxDet"))
-        // The connection and lock are usable again, and the number was not used up.
+        // The connection and lock are usable again.
         transfer("FH0000008", "111" to "1")
         assertEquals("S$yy/000001", save(find("FH0000008")))
     }
@@ -154,6 +186,7 @@ class BoxFromTransferDbTest {
         transfer("FH0000009", "111" to "1")
         val t = find("FH0000009")
         exec("insert into BFLKSA.dbo.TransferDetail (TrfNo, ItemCode, Quantity) values ('FH0000009', '333', 1)")
+        exec("update BFLDATA.dbo.BuildBoxTransferLog set Qty = 2")
         assertTrue(assertThrows(IllegalStateException::class.java) { save(t) }.message!!.contains("changed"))
         assertEquals(0, count("UPCBoxHead"))
     }
@@ -193,6 +226,44 @@ class BoxFromTransferDbTest {
         val boxes = together(8) { i, c -> transfers.filterIndexed { n, _ -> n % 8 == i }.map { save(it, c) } }.flatMap { it.getOrThrow() }
         assertEquals((1..40).map { "S$yy/%06d".format(it) }, boxes.sorted())
         assertEquals(80, count("UPCBoxDet"))
+        assertEquals("40", value("select count(distinct OldBoxNo) from USA.dbo.UPCBoxHead"))
+    }
+
+    @Test
+    fun `only open transfers of the log with the same quantity can be boxed`() {
+        fun refused(no: String) = assertThrows(IllegalStateException::class.java) { find(no) }.message!!
+        transfer("FH0000020", "111" to "1", log = false)
+        assertTrue(refused("FH0000020").contains("not in the Build Box transfer list"))
+        log("FH0000020", 5)
+        assertTrue(refused("FH0000020").contains("has quantity 1, but 5"))
+        exec("update BFLDATA.dbo.BuildBoxTransferLog set Qty = 1, status = 'C'")
+        assertTrue(refused("FH0000020").contains("not open"))
+        exec("update BFLDATA.dbo.BuildBoxTransferLog set status = 'N'")
+        val t = find("FH0000020")
+        exec("update BFLDATA.dbo.BuildBoxTransferLog set status = 'C'") // closed between scan and Save
+        assertTrue(assertThrows(IllegalStateException::class.java) { save(t) }.message!!.contains("not open"))
+        assertEquals(0, count("UPCBoxHead"))
+    }
+
+    @Test
+    fun `scan shows latest plus one, Save reads the latest again`() {
+        listOf("FH0000021", "FH0000022", "FH0000023").forEach { transfer(it, "111" to "1") }
+        exec("insert into USA.dbo.UPCBoxHead (BoxNo) values ('S$yy/000100')")
+        assertEquals("S$yy/000101", next())
+        assertEquals("showing a number does not use it up", "S$yy/000101", next())
+        assertEquals("S$yy/000101", save(find("FH0000021")))
+        assertEquals("S$yy/000102", next())
+        exec("insert into USA.dbo.UPCBoxHead (BoxNo) values ('S$yy/000102')") // another application, after the scan
+        assertEquals("S$yy/000103", save(find("FH0000022")))
+        assertEquals("S$yy/000104", save(find("FH0000023")))
+        assertEquals("no gaps", "5", value("select count(*) from USA.dbo.UPCBoxHead where BoxNo >= 'S$yy/000100'"))
+    }
+
+    @Test
+    fun `no sticker for a box that is not completely saved`() {
+        assertThrows(IllegalStateException::class.java) { BoxFromTransferRepository.boxLabel(conn, next(), "FH0000024") }
+        exec("insert into USA.dbo.UPCBoxHead (BoxNo, FPreparedBy, TrnDate, Time1) values ('S$yy/000050', 'FH0000024', '20261230', '10:00:00')")
+        assertThrows(IllegalStateException::class.java) { BoxFromTransferRepository.boxLabel(conn, "S$yy/000050", "FH0000024") }
     }
 
     @Test
@@ -227,7 +298,7 @@ class BoxFromTransferDbTest {
         assertEquals(60, results[0].getOrThrow())
         println("other application boxes: ${results[1].getOrThrow()}")
         assertTrue(results[1].getOrThrow() > 0)
-        assertEquals("60", value("select count(*) from USA.dbo.UPCBoxHead where FPreparedBy like 'FV%'"))
+        assertEquals("60", value("select count(*) from USA.dbo.UPCBoxHead where OldBoxNo like 'FV%'"))
         assertEquals(60, count("UPCBoxDet"))
     }
 }

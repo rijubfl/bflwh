@@ -94,7 +94,7 @@ private fun TransferBoxStatus.color() = when (this) {
 private val WideLayout = 600.dp
 
 /**
- * Warehouse > Build Box from Transfer: pick the shop, scan its transfers (one box each), Save, Print the box stickers.
+ * Warehouse > Build Box from Transfer: pick the shop, scan one transfer (= one box), Save, Print its sticker, then the next.
  * After every scan the focus is back on Transfer Number.
  */
 @Composable
@@ -152,7 +152,7 @@ fun BoxFromTransferContent(contentPadding: PaddingValues, vm: BoxFromTransferVie
                     onValueChange = {},
                     readOnly = true,
                     label = { Text("Generated Box Number") },
-                    placeholder = { Text("Assigned on Save", color = SubText) },
+                    placeholder = { Text("Assigned on scan", color = SubText) },
                     leadingIcon = { Icon(Icons.Filled.Inventory2, contentDescription = null) },
                     singleLine = true,
                     shape = FieldShape,
@@ -450,7 +450,7 @@ private fun TransferGrid(
                     items(newestFirst, key = { it.transferNo }) { row ->
                         GridRow(background = if (row === newestFirst.first()) BflYellow.copy(alpha = 0.22f) else Color.White) {
                             val t = row.transfer
-                            val boxNo = row.boxNo ?: "-"
+                            val boxNo = row.boxNo
                             if (wide) {
                                 Cell(t.shop.name, Modifier.weight(1.3f))
                                 Cell(t.transferNo, Modifier.weight(1.1f), bold = true)

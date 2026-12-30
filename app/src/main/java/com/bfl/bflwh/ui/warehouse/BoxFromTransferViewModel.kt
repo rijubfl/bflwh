@@ -10,7 +10,7 @@ import com.bfl.bflwh.data.BoxFromTransferRepository
 import com.bfl.bflwh.data.BoxFromTransferRepository.Shop
 import com.bfl.bflwh.data.BoxFromTransferRepository.Transfer
 import com.bfl.bflwh.data.PairedPrinter
-import com.bfl.bflwh.data.pallet.BoxLabel
+import com.bfl.bflwh.data.pallet.TransferBoxLabel
 import com.bfl.bflwh.data.print.BluetoothPrinter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -19,10 +19,10 @@ import kotlinx.coroutines.sync.withLock
 
 enum class TransferBoxStatus(val label: String) { PENDING("Pending"), SAVED("Saved"), PRINTED("Printed") }
 
-/** One scanned transfer = one box. [boxNo] is assigned by Save. */
+/** One scanned transfer = one box. [boxNo] is the next number at the scan, and the saved one once it is not [pending]. */
 data class TransferBoxRow(
     val transfer: Transfer,
-    val boxNo: String? = null,
+    val boxNo: String,
     val status: TransferBoxStatus = TransferBoxStatus.PENDING,
     /** The last Save ended without an answer from the server, so the box may exist already. */
     val saveUnknown: Boolean = false
@@ -55,7 +55,7 @@ class BoxFromTransferViewModel : ViewModel() {
         private set
     var printing by mutableStateOf(false)
         private set
-    /** Box No assigned last. */
+    /** Box No of the last scanned transfer. */
     var lastBoxNo by mutableStateOf("")
         private set
 
@@ -96,7 +96,10 @@ class BoxFromTransferViewModel : ViewModel() {
         transferNo = value
     }
 
-    /** Transfer scanned / Enter / scan button. The field is free for the next scan at once. */
+    /**
+     * Transfer scanned / Enter / scan button. One transfer at a time: the next one is accepted, and gets its Box No,
+     * only once the scanned one is saved or removed.
+     */
     fun addTransfer() {
         val scanned = transferNo.trim().uppercase()
         transferNo = ""
@@ -113,8 +116,13 @@ class BoxFromTransferViewModel : ViewModel() {
                         error = "Transfer $scanned is already scanned"
                         return@withLock
                     }
-                    val found = BoxFromTransferRepository.findTransfer(from!!, scanned)
-                    rows = rows + TransferBoxRow(found)
+                    rows.firstOrNull { it.pending }?.let {
+                        error = "Only one transfer can be scanned at a time.\nPlease Save or remove Transfer ${it.transferNo} first"
+                        return@withLock
+                    }
+                    val found = BoxFromTransferRepository.scan(from!!, scanned)
+                    rows = rows + TransferBoxRow(found.transfer, found.boxNo)
+                    lastBoxNo = found.boxNo
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -133,6 +141,7 @@ class BoxFromTransferViewModel : ViewModel() {
     fun remove(row: TransferBoxRow) {
         if (saving) return
         rows = rows.filterNot { it.pending && it.transferNo == row.transferNo }
+        if (rows.none { it.boxNo == lastBoxNo }) lastBoxNo = rows.lastOrNull()?.boxNo.orEmpty()
     }
 
     private fun update(transferNo: String, change: (TransferBoxRow) -> TransferBoxRow) {
@@ -141,6 +150,7 @@ class BoxFromTransferViewModel : ViewModel() {
 
     /**
      * Saves every pending transfer, each in its own transaction, so one refused transfer does not stop the others.
+     * The Box No is read again by the save, so it can differ from the one shown at the scan.
      * A refused one stays Pending. Stops at a connection or server error.
      */
     fun save() {
@@ -153,13 +163,17 @@ class BoxFromTransferViewModel : ViewModel() {
         saving = true
         viewModelScope.launch {
             var saved = 0
+            var savedBox = ""
             val problems = mutableListOf<String>()
+            val renumbered = mutableListOf<String>()
             try {
                 for (row in pending) {
                     try {
                         val boxNo = BoxFromTransferRepository.save(row.transfer, retry = row.saveUnknown)
                         update(row.transferNo) { it.copy(boxNo = boxNo, status = TransferBoxStatus.SAVED, saveUnknown = false) }
-                        lastBoxNo = boxNo
+                        if (boxNo != row.boxNo) renumbered += "${row.boxNo} is now $boxNo"
+                        if (lastBoxNo == row.boxNo) lastBoxNo = boxNo
+                        savedBox = boxNo
                         saved++
                     } catch (e: IllegalStateException) {
                         if (e is CancellationException) throw e
@@ -174,18 +188,25 @@ class BoxFromTransferViewModel : ViewModel() {
                 saving = false
             }
             if (problems.isEmpty()) {
-                message = if (saved == 1) "Saved Box $lastBoxNo" else "Saved $saved boxes"
+                message = (if (saved == 1) "Saved Box $savedBox" else "Saved $saved boxes") + renumberedText(renumbered)
             } else {
                 val more = if (problems.size > 2) "\n+ ${problems.size - 2} more" else ""
-                error = "Saved $saved of ${pending.size}.\n" + problems.take(2).joinToString("\n") + more
+                error = "Saved $saved of ${pending.size}.\n" + problems.take(2).joinToString("\n") + more + renumberedText(renumbered)
             }
         }
+    }
+
+    /** Box numbers that changed because other boxes were saved after the scan; the grid shows the new ones. */
+    private fun renumberedText(changes: List<String>) = when {
+        changes.isEmpty() -> ""
+        changes.size <= 2 -> "\nBox number changed: " + changes.joinToString(", ")
+        else -> "\n${changes.size} box numbers changed, see the list"
     }
 
     /** Prints the stickers of [boxes] one by one from their saved boxes; stops at the first error. Never saves a box. */
     fun print(context: Context, printer: PairedPrinter, boxes: List<TransferBoxRow>) {
         if (busy) return
-        val saved = boxes.filter { !it.pending && it.boxNo != null }
+        val saved = boxes.filter { !it.pending }
         if (saved.isEmpty()) {
             error = "Please Save before printing"
             return
@@ -196,8 +217,8 @@ class BoxFromTransferViewModel : ViewModel() {
             var sent = 0
             try {
                 for (row in saved) {
-                    val label = BoxFromTransferRepository.boxLabel(row.boxNo!!, row.transferNo, row.transfer.shop.name)
-                    BluetoothPrinter.print(appContext, printer.address, BoxLabel.zpl(label))
+                    val label = BoxFromTransferRepository.boxLabel(row.boxNo, row.transferNo)
+                    BluetoothPrinter.print(appContext, printer.address, TransferBoxLabel.zpl(label))
                     update(row.transferNo) { it.copy(status = TransferBoxStatus.PRINTED) }
                     sent++
                 }
