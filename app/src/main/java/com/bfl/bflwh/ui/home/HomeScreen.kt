@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AllInbox
 import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.ViewColumn
@@ -77,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.bfl.bflwh.data.BoxFromTransferRepository
 import com.bfl.bflwh.data.db.DbSession
 import com.bfl.bflwh.ui.profile.ProfileContent
 import com.bfl.bflwh.ui.robo.ChuteConfigurationContent
@@ -85,6 +87,7 @@ import com.bfl.bflwh.ui.robo.SupplierBoxesMultipleContent
 import com.bfl.bflwh.ui.settings.SettingsContent
 import com.bfl.bflwh.ui.theme.BflWhTheme
 import com.bfl.bflwh.ui.theme.BflYellow
+import com.bfl.bflwh.ui.warehouse.BoxFromTransferContent
 import kotlinx.coroutines.launch
 
 /** Menu ids that open a page inside Home; all others show "coming soon". */
@@ -99,8 +102,11 @@ object MenuIds {
     const val ROBO_OFFLOADING_BOXES = "robo_offloading_boxes"
     const val ROBO_SUPPLIER_BOXES_MULTIPLE = "robo_supplier_boxes_multiple"
 
+    // Warehouse
+    const val WH_BOX_FROM_TRANSFER = "wh_box_from_transfer"
+
     val withScreens = setOf(
-        PROFILE, SETTINGS, ROBO_CHUTE_CONFIG, ROBO_OFFLOADING_BOXES, ROBO_SUPPLIER_BOXES_MULTIPLE
+        PROFILE, SETTINGS, ROBO_CHUTE_CONFIG, ROBO_OFFLOADING_BOXES, ROBO_SUPPLIER_BOXES_MULTIPLE, WH_BOX_FROM_TRANSFER
     )
 }
 
@@ -132,6 +138,12 @@ private val menuSections = listOf(
             MenuItem(MenuIds.ROBO_AUTO_BUILDING, "Auto Building", Icons.Filled.AutoMode),
             MenuItem(MenuIds.ROBO_OFFLOADING_BOXES, "Offloading - Supplier Boxes", Icons.Filled.Unarchive, accessId = "nav_offloading_boxes"),
             MenuItem(MenuIds.ROBO_SUPPLIER_BOXES_MULTIPLE, "Supplier Boxes Multiple", Icons.Filled.AllInbox, accessId = "nav_supplier_boxes_multiple")
+        )
+    ),
+    MenuSection(
+        "Warehouse",
+        listOf(
+            MenuItem(MenuIds.WH_BOX_FROM_TRANSFER, "Build Box from Transfer", Icons.Filled.Inventory2, accessId = BoxFromTransferRepository.MENU_ID)
         )
     )
 )
@@ -229,6 +241,7 @@ fun HomeScreen(
                 MenuIds.ROBO_CHUTE_CONFIG -> ChuteConfigurationContent(contentPadding = padding)
                 MenuIds.ROBO_OFFLOADING_BOXES -> OffloadingBoxesContent(contentPadding = padding)
                 MenuIds.ROBO_SUPPLIER_BOXES_MULTIPLE -> SupplierBoxesMultipleContent(contentPadding = padding)
+                MenuIds.WH_BOX_FROM_TRANSFER -> BoxFromTransferContent(contentPadding = padding)
                 else -> HomeContent(
                     sections = sections,
                     onItemClick = onMenuClick,

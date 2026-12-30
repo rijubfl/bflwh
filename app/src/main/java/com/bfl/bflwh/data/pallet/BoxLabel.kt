@@ -12,7 +12,9 @@ data class BoxLabelData(
     val remarks: String,
     val userName: String,
     val buildTime: LocalDateTime,
-    val company: String = "BRANDS FOR LESS"
+    val company: String = "BRANDS FOR LESS",
+    /** Caption of the [palletNo] line; a box built from a transfer shows its shop there. */
+    val palletCaption: String = "Pallet no:"
 )
 
 /**
@@ -81,7 +83,7 @@ object BoxLabel {
             append("^FO0,418^A0N,62,$boxWidth^FB$width,1,0,C^FH\\^FD${PalletLabel.escape(box)}^FS\n")
             // Pallet No right under the Box No: small caption, value in larger text (as the reference label).
             val pallet = d.palletNo.trim().uppercase()
-            append(PalletLabel.text(margin, 548, 34, 32, "Pallet no:"))
+            append(PalletLabel.text(margin, 548, 34, 32, d.palletCaption))
             val palletWidth = PalletLabel.fitWidth(pallet, rightEdge - 250, 50, 30)
             append(PalletLabel.text(250, 552, 50, palletWidth, PalletLabel.cut(pallet, rightEdge - 250, palletWidth)))
             // A gap, then Remarks / User / PoNo in small text and the Build Date.
