@@ -418,12 +418,13 @@ private val PickerSearchBg = Color(0xFFF5F5F5)
 
 /** Shop picker (same look as BflDialog): search (contains, case ignored), tap a shop to pick it. */
 @Composable
-private fun ShopPickerDialog(
+internal fun ShopPickerDialog(
     shops: List<String>,
     selected: String,
     loading: Boolean,
     onPick: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    title: String = "Change Shop"
 ) {
     var query by remember { mutableStateOf("") }
     val matches = remember(query, shops) {
@@ -466,7 +467,7 @@ private fun ShopPickerDialog(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("Change Shop", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = PickerText)
+                        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = PickerText)
                         Text(
                             when {
                                 loading -> "Loading shops…"
